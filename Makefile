@@ -196,21 +196,24 @@ vfio-udev:
 
 # --- Run in QEMU -------------------------------------------------------------
 # QEMU's vvfat driver shows build/efi as the EFI system disk.
-# The QCA6174 is passed through with vfio-pci when its VFIO group exists.
-# If it is not bound yet, ask for root and run 'make vfio-bind' first.
+# The QCA6174 is passed through with vfio-pci only when its VFIO group exists
+# (run 'make vfio-bind' once as root). Without it, QEMU boots without the card.
+comma := ,
+QCA_VFIO_OPT = $(if $(wildcard $(QCA_VFIO)),-device vfio-pci$(comma)host=$(QCA_PCI))
 run: $(BOOT_EFI)
-	@test -e $(QCA_VFIO) || { echo "QCA6174 not bound yet: run make vfio-bind as root once first"; exit 1; }
 	mkdir -p $(BUILD_DIR)/efi/EFI/BOOT
 	cp $(BOOT_EFI) $(BUILD_DIR)/efi/EFI/BOOT/BOOTX64.EFI
 	cp $(OVMF_VARS) $(BUILD_DIR)/OVMF_VARS.fd
+	@if [ -e $(QCA_VFIO) ]; then echo "QEMU: passing through QCA6174 at $(QCA_PCI)"; \
+	else echo "QEMU: $(QCA_VFIO) missing, booting without QCA6174"; fi
 	qemu-system-x86_64 \
 		-m 512M \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,format=raw,file=$(BUILD_DIR)/OVMF_VARS.fd \
 		-drive file=fat:rw:$(BUILD_DIR)/efi,format=raw,if=ide \
-		-device vfio-pci,host=$(QCA_PCI) \
+		$(QCA_VFIO_OPT) \
 		-net none
-	@echo "card stays on vfio-pci: run make vfio-unbind as root to return it to ath10k_pci"
+	@if [ -e $(QCA_VFIO) ]; then echo "card stays on vfio-pci: run make vfio-unbind as root to return it to ath10k_pci"; fi
 
 clean:
 	rm -rf $(BUILD_DIR)
