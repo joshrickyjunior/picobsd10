@@ -1,13 +1,19 @@
-/* /bin/xterm - PatchworkOS X11 terminal emulator.
+/* /bin/xterm - PatchworkOS X11 terminal emulator (libX11 + libc).
  *
  * Creates a window on /bin/X, starts its own /bin/sh, renders the shell's
- * character stream and forwards keyboard events to the shell.
+ * character stream and forwards keyboard events to the foreground program
+ * (shell or a foreground child such as /bin/top or /bin/ps).
  */
 
 #include "lib.h"
+#include "libX11.h"
 
-static UINT32 g_Win;
-static UINT32 g_ShellPid;
+static Display *g_Dpy;
+static GC       g_Gc;
+static Window   g_Win;
+static UINT32   g_Pid;
+static UINT32   g_ShellPid;
+static UINT32   g_FgPid;
 
 #define TERM_ROWS 18
 #define TERM_COLS 76
@@ -18,28 +24,13 @@ static char   g_Lines[TERM_ROWS][TERM_COLS + 1];
 static UINT32 g_Row;
 static UINT32 g_Col;
 
-static void xreq(XMSG *m) {
-    m->Win = g_Win;
-    msg_send(X_PID, m);
-}
-
 static void send_clear_screen_cmd(void) {
-    XMSG m;
-    memset(&m, 0, sizeof(m));
-    m.Type = XREQ_CLEAR;
-    m.Color = 0x000F1015;
-    xreq(&m);
+    XClearWindow(g_Dpy, g_Win);
 }
 
 static void send_text_cmd(INT32 x, INT32 y, const char *text) {
-    XMSG m;
-    memset(&m, 0, sizeof(m));
-    m.Type = XREQ_TEXT;
-    m.X = x;
-    m.Y = y;
-    m.Color = 0x00E0E0E0;
-    str_copy(m.Text, text, X_TEXT_MAX);
-    xreq(&m);
+    XSetForeground(g_Dpy, g_Gc, 0x00E0E0E0);
+    XDrawString(g_Dpy, g_Win, g_Gc, x, y, text, -1);
 }
 
 static void clear_line(UINT32 row) {
@@ -94,8 +85,18 @@ static void term_clear_all(void) {
 }
 
 static void start_shell(void) {
-    INT64 pid = sys_spawn("bin/sh");
-    if (pid <= 0) {
+    char tty_env[40];
+    snprintf(tty_env, sizeof(tty_env), "PATCHWORK_TTY=%u", (unsigned int)g_Pid);
+    char *const envp[] = {
+        "PATH=/bin", "TERM=xterm", "HOME=/", "USER=root", tty_env, NULL
+    };
+    int pid = fork();
+    if (pid == 0) {
+        char *const argv[] = { "/bin/sh", NULL };
+        (void)execve("/bin/sh", argv, envp);
+        exit(127);
+    }
+    if (pid < 0) {
         const char *msg = "CANNOT START /BIN/SH";
         for (UINT32 i = 0; msg[i]; i++) term_feed(msg[i]);
         redraw();
@@ -110,64 +111,75 @@ static void start_shell(void) {
 
 static void handle_message(XMSG *m) {
     if (m->Type == XSH_OUTPUT) {
-        if (m->Sender != g_ShellPid) return;
+        UINT32 owner = g_FgPid ? g_FgPid : g_ShellPid;
+        if (m->Sender != owner) return;
         for (UINT32 i = 0; m->Text[i]; i++) term_feed(m->Text[i]);
         redraw();
         return;
     }
     if (m->Type == XSH_CLEAR) {
-        if (m->Sender != g_ShellPid) return;
+        UINT32 owner = g_FgPid ? g_FgPid : g_ShellPid;
+        if (m->Sender != owner) return;
         term_clear_all();
         redraw();
         return;
     }
+    if (m->Type == XSH_FG) {
+        if (m->Sender != g_ShellPid) return;
+        g_FgPid = (UINT32)(m->Param1 > 0 ? m->Param1 : 0);
+        return;
+    }
     if (m->Type == XEV_KEY) {
-        if (g_ShellPid == 0) return;
+        if (m->Param3 == 0) return; /* ignore key release */
+        UINT32 target = g_FgPid ? g_FgPid : g_ShellPid;
+        if (target == 0) return;
         XMSG out;
         memset(&out, 0, sizeof(out));
         out.Type = XSH_INPUT;
         out.Param1 = m->Param1;
-        msg_send(g_ShellPid, &out);
+        msg_send(target, &out);
         return;
     }
     if (m->Type == XEV_CLOSE) {
+        if (g_FgPid != 0) {
+            (void)kill((int)g_FgPid, 15);
+        }
         if (g_ShellPid != 0) {
             XMSG out;
             memset(&out, 0, sizeof(out));
             out.Type = XSH_EXIT;
             msg_send(g_ShellPid, &out);
         }
-        sys_exit(0);
+        exit(0);
     }
 }
 
 void user_main(const BOOT_INFO *info) {
     (void)info;
-    g_Win = sys_getpid();
+    g_Dpy = XOpenDisplay(NULL);
+    if (!g_Dpy) exit(1);
+    g_Gc = XCreateGC(g_Dpy, 0, 0, NULL);
+    if (!g_Gc) exit(1);
+    g_Pid = (UINT32)getpid();
     g_ShellPid = 0;
+    g_FgPid = 0;
     term_clear_all();
 
-    XMSG m;
-    memset(&m, 0, sizeof(m));
-    m.Type = XREQ_CREATE;
-    m.Win = g_Win;
-    m.X = 24 + (INT32)(g_Win % 6) * 30;
-    m.Y = 34 + (INT32)(g_Win % 4) * 26;
-    m.W = WIN_W;
-    m.H = WIN_H;
-    str_copy(m.Text, "XTERM", X_TEXT_MAX);
-    xreq(&m);
-
-    memset(&m, 0, sizeof(m));
-    m.Type = XREQ_MAP;
-    xreq(&m);
+    g_Win = XCreateSimpleWindow(g_Dpy, 0,
+                                24 + (INT32)(g_Pid % 6) * 30,
+                                34 + (INT32)(g_Pid % 4) * 26,
+                                WIN_W, WIN_H, 0, 0, 0x000F1015);
+    XStoreName(g_Dpy, g_Win, "XTERM");
+    XMapWindow(g_Dpy, g_Win);
 
     redraw();
     start_shell();
 
     for (;;) {
-        XMSG msg;
-        while (msg_recv(&msg) > 0) handle_message(&msg);
-        sys_yield();
+        XEvent ev;
+        while (XNextEvent(g_Dpy, &ev)) handle_message(&ev.raw);
+        INT32 status = 0;
+        while (wait4(-1, &status, FBSD_WNOHANG, NULL) > 0) {}
+        sched_yield();
     }
 }

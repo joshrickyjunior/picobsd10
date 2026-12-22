@@ -8,6 +8,7 @@
  */
 
 #include "lib.h"
+#include "libX11.h"
 
 #define MAX_FRAMES 10
 #define TITLE_HEIGHT 24
@@ -28,7 +29,7 @@
 #define MENU_H (MENU_ITEM_COUNT * MENU_ITEM_H + 8)
 
 static const char *const g_MenuNames[MENU_ITEM_COUNT] = { "XTERM", "GEARS" };
-static const char *const g_MenuPaths[MENU_ITEM_COUNT] = { "bin/xterm", "bin/gears" };
+static const char *const g_MenuPaths[MENU_ITEM_COUNT] = { "/bin/xterm", "/bin/gears" };
 
 typedef struct {
     int    Used;
@@ -54,20 +55,30 @@ static UINT32 g_ZCounter;
 static UINT32 g_DragWin;
 static INT32  g_DragOffX;
 static INT32  g_DragOffY;
+static UINT32 g_ResizeWin;
+static int    g_ResizeEdges;
+static INT32  g_ResizeStartX;
+static INT32  g_ResizeStartY;
+static UINT32 g_ResizeStartW;
+static UINT32 g_ResizeStartH;
 static int    g_MenuOpen;
+
+static Display *g_Dpy;
+static GC       g_Gc;
+
+#define RESIZE_GRIP 16
 
 static INT32 menu_y(void) { return (INT32)g_ScreenH - TASKBAR_HEIGHT - MENU_H; }
 
-static void xreq(XMSG *m) {
-    msg_send(X_PID, m);
-}
-
 static void send_simple(UINT32 type, UINT32 win) {
-    XMSG m;
-    memset(&m, 0, sizeof(m));
-    m.Type = type;
-    m.Win = win;
-    xreq(&m);
+    switch (type) {
+        case XREQ_MAP: XMapWindow(g_Dpy, win); break;
+        case XREQ_UNMAP: XUnmapWindow(g_Dpy, win); break;
+        case XREQ_DESTROY: XDestroyWindow(g_Dpy, win); break;
+        case XREQ_RESET: XResetWindow(g_Dpy, win); break;
+        case XREQ_FOCUS: XFocusWindow(g_Dpy, win); break;
+        default: break;
+    }
 }
 
 static void send_focus(UINT32 win) {
@@ -79,68 +90,46 @@ static void focus_client(FRAME *f) {
     send_focus(f->ClientWin);
 }
 
+static void launch_program(const char *path) {
+    int pid = fork();
+    if (pid == 0) {
+        char *const argv[] = { (char *)path, NULL };
+        char *const envp[] = { "PATH=/bin", "HOME=/", "USER=root", NULL };
+        (void)execve(path, argv, envp);
+        exit(127);
+    }
+}
+
 static void send_configure(UINT32 win, INT32 x, INT32 y, INT32 w, INT32 h) {
-    XMSG m;
-    memset(&m, 0, sizeof(m));
-    m.Type = XREQ_MOVE;
-    m.Win = win;
-    m.X = x;
-    m.Y = y;
-    m.W = w;
-    m.H = h;
-    xreq(&m);
+    XMoveResizeWindow(g_Dpy, win, x, y, (unsigned int)w, (unsigned int)h);
 }
 
 /* client = 0 for taskbar/menu override windows, else the client window this
  * frame belongs to (Flags bit1 marks a frame window). */
 static void send_create(UINT32 win, INT32 x, INT32 y, INT32 w, INT32 h, const char *title,
                         UINT32 client) {
-    XMSG m;
-    memset(&m, 0, sizeof(m));
-    m.Type = XREQ_CREATE;
-    m.Win = win;
-    m.Flags = client ? 3 : 1; /* bit0 override, bit1 frame */
-    m.Param3 = (INT32)client;
-    m.X = x;
-    m.Y = y;
-    m.W = w;
-    m.H = h;
-    str_copy(m.Text, title, X_TEXT_MAX);
-    xreq(&m);
+    XCreateWindowWithId(g_Dpy, win, x, y, (unsigned int)w, (unsigned int)h,
+                        client ? 3UL : 1UL, client, title);
 }
 
 static void send_fill(UINT32 win, INT32 x, INT32 y, INT32 w, INT32 h, UINT32 color) {
-    XMSG m;
-    memset(&m, 0, sizeof(m));
-    m.Type = XREQ_FILL;
-    m.Win = win;
-    m.X = x;
-    m.Y = y;
-    m.W = w;
-    m.H = h;
-    m.Color = color;
-    xreq(&m);
+    XSetForeground(g_Dpy, g_Gc, color);
+    XFillRectangle(g_Dpy, win, g_Gc, x, y, (unsigned int)w, (unsigned int)h);
+}
+
+static void send_line(UINT32 win, INT32 x0, INT32 y0, INT32 x1, INT32 y1, UINT32 color) {
+    XSetForeground(g_Dpy, g_Gc, color);
+    XDrawLine(g_Dpy, win, g_Gc, x0, y0, x1, y1);
 }
 
 static void send_text(UINT32 win, INT32 x, INT32 y, UINT32 color, const char *text) {
-    XMSG m;
-    memset(&m, 0, sizeof(m));
-    m.Type = XREQ_TEXT;
-    m.Win = win;
-    m.X = x;
-    m.Y = y;
-    m.Color = color;
-    str_copy(m.Text, text, X_TEXT_MAX);
-    xreq(&m);
+    XSetForeground(g_Dpy, g_Gc, color);
+    XDrawString(g_Dpy, win, g_Gc, x, y, text, -1);
 }
 
 static void send_clear(UINT32 win, UINT32 color) {
-    XMSG m;
-    memset(&m, 0, sizeof(m));
-    m.Type = XREQ_CLEAR;
-    m.Win = win;
-    m.Color = color;
-    xreq(&m);
+    XSetWindowBackground(g_Dpy, win, color);
+    XClearWindow(g_Dpy, win);
 }
 
 static void button_rect(int index, INT32 *x, INT32 *w) {
@@ -205,6 +194,14 @@ static void draw_frame(FRAME *f) {
     send_fill(f->FrameWin, fw - 2, TITLE_HEIGHT, 2, fh - TITLE_HEIGHT, 0x00C0C0C0);
     send_fill(f->FrameWin, 0, fh - 2, fw, 2, 0x00C0C0C0);
 
+    /* Resize grip in the bottom-right corner. */
+    send_fill(f->FrameWin, fw - RESIZE_GRIP, fh - RESIZE_GRIP, RESIZE_GRIP, RESIZE_GRIP,
+              0x00C0C0C0);
+    for (int k = 0; k < 3; k++) {
+        INT32 off = 5 + k * 4;
+        send_line(f->FrameWin, fw - 3 - off, fh - 3, fw - 3, fh - 3 - off, 0x00404040);
+    }
+
     /* Title text, cut so it does not run under the buttons. */
     INT32 max_chars = (fw - 70) / 8;
     char title[48];
@@ -234,6 +231,7 @@ static void minimize_frame(FRAME *f) {
     send_simple(XREQ_UNMAP, f->FrameWin);
     f->Minimized = 1;
     if (g_DragWin == f->ClientWin) g_DragWin = 0;
+    if (g_ResizeWin == f->ClientWin) g_ResizeWin = 0;
     draw_taskbar();
 }
 
@@ -249,6 +247,7 @@ static void close_frame(FRAME *f) {
     send_simple(XREQ_DESTROY, f->ClientWin);
     send_simple(XREQ_DESTROY, f->FrameWin);
     if (g_DragWin == f->ClientWin) g_DragWin = 0;
+    if (g_ResizeWin == f->ClientWin) g_ResizeWin = 0;
     /* Remove the entry and pack the list so taskbar buttons have no gaps. */
     int index = (int)(f - g_Frames);
     for (int i = index; i < MAX_FRAMES - 1; i++) g_Frames[i] = g_Frames[i + 1];
@@ -271,6 +270,24 @@ static void toggle_maximize(FRAME *f) {
         send_configure(f->ClientWin, f->RX, f->RY, (INT32)f->RW, (INT32)f->RH);
     }
     if (g_DragWin == f->ClientWin) g_DragWin = 0;
+    if (g_ResizeWin == f->ClientWin) g_ResizeWin = 0;
+}
+
+/* Return resize edge bits: 1 = right, 2 = bottom, 3 = corner. */
+static int resize_edges_for(FRAME *f, INT32 x, INT32 y) {
+    if (!f || !f->Used || f->Minimized || f->Maximized) return 0;
+    INT32 fx = f->CX - 2;
+    INT32 fy = f->CY - TITLE_HEIGHT;
+    INT32 fw = (INT32)f->CW + 4;
+    INT32 fh = (INT32)f->CH + TITLE_HEIGHT + 2;
+    INT32 right = fx + fw;
+    INT32 bottom = fy + fh;
+    if (x < fx || x >= right || y < fy || y >= bottom) return 0;
+    if (x >= right - RESIZE_GRIP && y >= bottom - RESIZE_GRIP) return 3;
+    int edges = 0;
+    if (x >= right - 5 && y >= f->CY && y < bottom) edges |= 1;
+    if (y >= bottom - 5 && x >= fx && x < right) edges |= 2;
+    return edges;
 }
 
 static void handle_mouse(XMSG *m) {
@@ -306,7 +323,7 @@ static void handle_mouse(XMSG *m) {
                 for (int i = 0; i < MENU_ITEM_COUNT; i++) {
                     if (m->Y >= my + 4 + i * MENU_ITEM_H &&
                         m->Y < my + 4 + i * MENU_ITEM_H + MENU_ITEM_H - 2) {
-                        (void)sys_spawn(g_MenuPaths[i]);
+                        launch_program(g_MenuPaths[i]);
                     }
                 }
             }
@@ -324,6 +341,18 @@ static void handle_mouse(XMSG *m) {
             }
         }
         if (!hit) return;
+        int edges = resize_edges_for(hit, m->X, m->Y);
+        if (edges) {
+            focus_client(hit);
+            g_ResizeWin = hit->ClientWin;
+            g_ResizeEdges = edges;
+            g_ResizeStartX = m->X;
+            g_ResizeStartY = m->Y;
+            g_ResizeStartW = hit->CW;
+            g_ResizeStartH = hit->CH;
+            g_DragWin = 0;
+            return;
+        }
         if (m->Y < hit->CY) {
             /* Title bar: control buttons, otherwise focus and start a drag. */
             INT32 fw = (INT32)hit->CW + 4;
@@ -355,6 +384,28 @@ static void handle_mouse(XMSG *m) {
     }
     if (m->Param2 == 1) {
         g_DragWin = 0;
+        g_ResizeWin = 0;
+        return;
+    }
+    if (g_ResizeWin != 0) {
+        FRAME *rf = find_frame_by_client(g_ResizeWin);
+        if (!rf) { g_ResizeWin = 0; return; }
+        INT32 dx = m->X - g_ResizeStartX;
+        INT32 dy = m->Y - g_ResizeStartY;
+        INT32 nw = (INT32)g_ResizeStartW + ((g_ResizeEdges & 1) ? dx : 0);
+        INT32 nh = (INT32)g_ResizeStartH + ((g_ResizeEdges & 2) ? dy : 0);
+        INT32 minw = 220, minh = 160;
+        INT32 maxw = (INT32)g_ScreenW - rf->CX - 2;
+        INT32 maxh = (INT32)g_ScreenH - TASKBAR_HEIGHT - rf->CY - 2;
+        if (maxw < minw) maxw = minw;
+        if (maxh < minh) maxh = minh;
+        if (nw < minw) nw = minw;
+        if (nh < minh) nh = minh;
+        if (nw > maxw) nw = maxw;
+        if (nh > maxh) nh = maxh;
+        if (nw != (INT32)rf->CW || nh != (INT32)rf->CH) {
+            send_configure(rf->ClientWin, rf->CX, rf->CY, nw, nh);
+        }
         return;
     }
     if (g_DragWin == 0) return;
@@ -427,6 +478,14 @@ static void handle_message(XMSG *m) {
         if (resize) draw_frame(f);
         return;
     }
+    if (m->Type == XEV_RENAME) {
+        FRAME *f = find_frame_by_client(m->Win);
+        if (!f) return;
+        str_copy(f->Title, m->Text, sizeof(f->Title));
+        draw_frame(f);
+        draw_taskbar();
+        return;
+    }
     if (m->Type == XEV_MOUSE) {
         handle_mouse(m);
         return;
@@ -443,14 +502,20 @@ static void create_taskbar(void) {
 }
 
 void user_main(const BOOT_INFO *info) {
+    g_Dpy = XOpenDisplay(NULL);
+    if (!g_Dpy) exit(1);
+    g_Gc = XCreateGC(g_Dpy, 0, 0, NULL);
+    if (!g_Gc) exit(1);
     g_ScreenW = info->Width;
     g_ScreenH = info->Height;
 
     create_taskbar();
 
     for (;;) {
-        XMSG msg;
-        while (msg_recv(&msg) > 0) handle_message(&msg);
-        sys_yield();
+        XEvent ev;
+        while (XNextEvent(g_Dpy, &ev)) handle_message(&ev.raw);
+        INT32 status = 0;
+        while (wait4(-1, &status, FBSD_WNOHANG, NULL) > 0) {}
+        sched_yield();
     }
 }

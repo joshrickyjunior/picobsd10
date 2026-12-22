@@ -5,6 +5,10 @@ ENTRY(_start)
 SECTIONS {
     . = 0;
 
+    .note.tag : {
+        KEEP(*(.note.tag))
+    }
+
     .text : {
         *(.text.boot)
         *(.text .text.*)
@@ -29,7 +33,7 @@ SECTIONS {
 
     /DISCARD/ : {
         *(.comment)
-        *(.note .note.*)
+        *(.note .note.gnu.*)
         *(.eh_frame .eh_frame.*)
     }
 }

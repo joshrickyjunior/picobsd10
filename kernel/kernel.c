@@ -9,6 +9,8 @@
  * ============================================================================ */
 
 #include "../include/bootinfo.h"
+#include "../include/fbsd.h"
+#include "vfs.h"
 
 #define PAGE_SIZE_2M 0x200000ULL
 #define IDENTITY_MAP_LIMIT 0x100000000ULL
@@ -46,6 +48,10 @@ static void serial_putc(char c) {
 
 static void serial_puts(const char *text) {
     while (*text) serial_putc(*text++);
+}
+
+void kernel_serial_write(const UINT8 *buf, UINT64 len) {
+    for (UINT64 i = 0; i < len; i++) serial_putc((char)buf[i]);
 }
 
 static void serial_hex(UINT64 value) {
@@ -268,16 +274,27 @@ static UINT64 gdt[7];
 static TSS tss;
 static IDT_ENTRY idt[256];
 
+extern void syscall_entry(void);
+
+static void syscall_init(void) {
+    /* Enable SYSCALL/SYSRET (EFER.SCE) and set STAR, LSTAR and SFMASK. */
+    UINT64 efer = read_msr(0xC0000080);
+    write_msr(0xC0000080, efer | 1ULL);
+    write_msr(0xC0000081, ((UINT64)0x10 << 48) | ((UINT64)0x08 << 32));
+    write_msr(0xC0000082, (UINT64)syscall_entry);
+    write_msr(0xC0000084, 0x200); /* clear IF on entry */
+}
+
 static void gdt_init(void) {
     memset(&tss, 0, sizeof(tss));
     tss.rsp0 = (UINT64)kernel_stack_top;
     tss.iomap_base = sizeof(TSS);
 
     gdt[0] = 0;
-    gdt[1] = 0x00AF9A000000FFFFULL; /* kernel code, 64-bit */
-    gdt[2] = 0x00CF92000000FFFFULL; /* kernel data */
-    gdt[3] = 0x00AFFA000000FFFFULL; /* user code, 64-bit, DPL 3 */
-    gdt[4] = 0x00CFF2000000FFFFULL; /* user data, DPL 3 */
+    gdt[1] = 0x00AF9A000000FFFFULL; /* kernel code, 64-bit (0x08) */
+    gdt[2] = 0x00CF92000000FFFFULL; /* kernel data (0x10) */
+    gdt[3] = 0x00CFF2000000FFFFULL; /* user data, DPL 3 (0x1B) */
+    gdt[4] = 0x00AFFA000000FFFFULL; /* user code, 64-bit, DPL 3 (0x23) */
 
     UINT64 tss_base = (UINT64)&tss;
     UINT64 tss_limit = sizeof(TSS) - 1;
@@ -490,8 +507,7 @@ static void ps2_keyboard_byte(UINT8 byte) {
     UINT8 scan_code = byte & 0x7F;
     if (scan_code == 0x2A) { left_shift = !released; return; }
     if (scan_code == 0x36) { right_shift = !released; return; }
-    if (released) return;
-    if (scan_code == 0x3A) { caps_lock = !caps_lock; return; }
+    if (!released && scan_code == 0x3A) { caps_lock = !caps_lock; return; }
 
     char ch = scan_codes[scan_code];
     if (ch >= 'a' && ch <= 'z') {
@@ -511,7 +527,8 @@ static void ps2_keyboard_byte(UINT8 byte) {
             case '/': ch = '?'; break;
         }
     }
-    if (ch) queue_event(0, (UINT8)ch, 0, 0);
+    /* INPUT_EVENT.B is the key press flag for Type 0 events. */
+    if (ch) queue_event(0, (UINT8)ch, released ? 0 : 1, 0);
 }
 
 static void ps2_mouse_byte(UINT8 byte) {
@@ -547,11 +564,12 @@ typedef struct {
 } REGISTERS;
 
 /* ----------------------------------------------------------------------------
- * Processes and message queues
+ * Processes, FreeBSD syscalls and message queues
  * ---------------------------------------------------------------------------- */
 
 #define MSG_BYTES 256
 #define INBOX_SIZE 64
+#define SYSCALL_BLOCKED ((INT64)(-0x7FFFFFFFFFFFFFFFLL))
 
 typedef struct {
     UINT32 Len;
@@ -560,38 +578,360 @@ typedef struct {
 
 typedef struct {
     int       Alive;
+    int       Zombie;
+    int       Waiting;
+    UINT32    PPid;
+    int       ExitStatus;
     REGISTERS Regs;
     PMESSAGE  Inbox[INBOX_SIZE];
     UINT32    Head, Tail, Count;
+    VFILE     Fds[VFS_MAX_FDS];
+    int       Cwd;
+    UINT32    Umask;
+    INT32     WaitPid;
+    UINT64    WaitStatusPtr;
+    UINT64    WaitRusagePtr;
+    UINT64    Syscalls;
+    char      Name[PROC_NAME_MAX];
 } PROCESS;
 
 static PROCESS g_Procs[MAX_PROCESSES];
 static int g_Current;
 static const UINT8 *g_Ramdisk;
 static UINT64 g_RamdiskSize;
+static UINT64 g_ClockTicks;
 
-/* Switch to the next live process. Called from the syscall handler. */
+static UINT64 load_elf_pie(const UINT8 *elf, UINT64 size, UINT64 base);
+static void process_set_name(PROCESS *p, const char *path);
+static UINT64 slot_base(int slot);
+static UINT64 slot_stack_top(int slot);
+static int load_program_file(int slot, const char *path, UINT32 ppid, int open_stdio);
+static INT64 spawn_program(const char *name);
+
+/* --- user memory access ---------------------------------------------------- */
+
+static int user_range_ok(UINT64 addr, UINT64 len) {
+    if (addr < USER_WINDOW_BASE || addr >= USER_MEMORY_END) return 0;
+    if (len > USER_MEMORY_END - addr) return 0;
+    return 1;
+}
+
+static int copy_from_user(void *dst, UINT64 src, UINT64 len) {
+    if (len == 0) return 0;
+    if (!user_range_ok(src, len)) return -EFAULT;
+    const UINT8 *s = (const UINT8 *)src;
+    UINT8 *d = (UINT8 *)dst;
+    for (UINT64 i = 0; i < len; i++) d[i] = s[i];
+    return 0;
+}
+
+static int copy_to_user(UINT64 dst, const void *src, UINT64 len) {
+    if (len == 0) return 0;
+    if (!user_range_ok(dst, len)) return -EFAULT;
+    const UINT8 *s = (const UINT8 *)src;
+    UINT8 *d = (UINT8 *)dst;
+    for (UINT64 i = 0; i < len; i++) d[i] = s[i];
+    return 0;
+}
+
+static int copy_user_string(UINT64 addr, char *out, int max) {
+    if (addr < USER_WINDOW_BASE || addr >= USER_MEMORY_END) return -EFAULT;
+    for (int i = 0; i < max - 1; i++) {
+        if (!user_range_ok(addr + (UINT64)i, 1)) return -EFAULT;
+        char c = ((const char *)addr)[i];
+        out[i] = c;
+        if (c == 0) return 0;
+    }
+    out[max - 1] = 0;
+    return -ENAMETOOLONG;
+}
+
+/* --- process table --------------------------------------------------------- */
+
+static void process_close_fds(PROCESS *p) {
+    for (int i = 0; i < VFS_MAX_FDS; i++) {
+        if (p->Fds[i].Used) vfs_close(p->Fds, i);
+    }
+}
+
+static void process_open_stdio(PROCESS *p) {
+    for (int i = 0; i < 3; i++) {
+        if (vfs_open_console(p->Fds) < 0) break;
+    }
+}
+
+/* Switch to the next live, runnable process. */
 static void schedule_next(REGISTERS *regs) {
     g_Procs[g_Current].Regs = *regs;
     int next = g_Current;
     for (int i = 1; i <= MAX_PROCESSES; i++) {
         int index = (g_Current + i) % MAX_PROCESSES;
-        if (g_Procs[index].Alive) { next = index; break; }
+        if (g_Procs[index].Alive && !g_Procs[index].Zombie && !g_Procs[index].Waiting) {
+            next = index;
+            break;
+        }
     }
     g_Current = next;
     *regs = g_Procs[next].Regs;
 }
 
-/* Returns 0 on success, -1 if the target inbox is full, -2 on a bad call. */
-static INT64 sys_msg_send(INT32 target_pid, const UINT8 *data, UINT64 len) {
-    if (target_pid < 1 || target_pid > MAX_PROCESSES) return -2;
+static void terminate_process(int index, int encoded_status, REGISTERS *regs) {
+    PROCESS *self = &g_Procs[index];
+    int self_pid = index + 1;
+    process_close_fds(self);
+    self->ExitStatus = encoded_status;
+    self->Zombie = 1;
+    self->Waiting = 0;
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        PROCESS *c = &g_Procs[i];
+        if (i == index || !c->Alive) continue;
+        if ((int)c->PPid == self_pid) {
+            c->PPid = 0;
+            if (c->Zombie) { c->Alive = 0; c->Zombie = 0; }
+        }
+    }
+    int ppid = (int)self->PPid;
+    if (ppid >= 1 && ppid <= MAX_PROCESSES && ppid - 1 != index) {
+        PROCESS *parent = &g_Procs[ppid - 1];
+        if (parent->Alive && !parent->Zombie && parent->Waiting &&
+            (parent->WaitPid <= 0 || parent->WaitPid == self_pid)) {
+            parent->Waiting = 0;
+            parent->Regs.rax = (UINT64)self_pid;
+            parent->Regs.rflags &= ~1ULL;
+            if (parent->WaitStatusPtr) {
+                copy_to_user(parent->WaitStatusPtr, &encoded_status, 4);
+            }
+            if (parent->WaitRusagePtr) {
+                static const UINT8 zeros[144] = {0};
+                copy_to_user(parent->WaitRusagePtr, zeros, sizeof(zeros));
+            }
+            parent->WaitStatusPtr = 0;
+            parent->WaitRusagePtr = 0;
+            self->Alive = 0;
+            self->Zombie = 0;
+        }
+    } else {
+        self->Alive = 0;
+        self->Zombie = 0;
+    }
+    if (regs) schedule_next(regs);
+}
+
+static void do_exit(REGISTERS *regs, int code) {
+    terminate_process(g_Current, (code & 0xff) << 8, regs);
+}
+
+static INT64 do_fork(REGISTERS *regs) {
+    PROCESS *parent = &g_Procs[g_Current];
+    int slot = -1;
+    for (int i = 2; i < MAX_PROCESSES; i++) {
+        if (!g_Procs[i].Alive) { slot = i; break; }
+    }
+    if (slot < 0) return -EAGAIN;
+
+    UINT8 *dst = (UINT8 *)slot_base(slot);
+    const UINT8 *src = (const UINT8 *)slot_base(g_Current);
+    for (UINT64 i = 0; i < USER_WINDOW_SIZE; i++) dst[i] = src[i];
+    UINT8 *dst_stack = (UINT8 *)(USER_STACK_BASE + (UINT64)slot * USER_STACK_SIZE);
+    const UINT8 *src_stack =
+        (const UINT8 *)(USER_STACK_BASE + (UINT64)g_Current * USER_STACK_SIZE);
+    for (UINT64 i = 0; i < USER_STACK_SIZE; i++) dst_stack[i] = src_stack[i];
+
+    PROCESS *child = &g_Procs[slot];
+    memset(child, 0, sizeof(*child));
+    child->Alive = 1;
+    child->PPid = (UINT32)(g_Current + 1);
+    memcpy(child->Name, parent->Name, sizeof(child->Name));
+    child->Cwd = parent->Cwd;
+    child->Umask = parent->Umask;
+    vfs_fork_fds(child->Fds, parent->Fds);
+    child->Regs = *regs;
+    child->Regs.rax = 0;
+    child->Regs.rflags &= ~1ULL;
+
+    /* The child runs in the parent's code until execve replaces its window,
+     * so move its stack pointers into the copied stack in its own slot. */
+    INT64 stack_delta = ((INT64)slot - (INT64)g_Current) * (INT64)USER_STACK_SIZE;
+    UINT64 stack_lo = USER_STACK_BASE + (UINT64)g_Current * USER_STACK_SIZE;
+    UINT64 stack_hi = stack_lo + USER_STACK_SIZE;
+#define RELOCATE_STACK_PTR(v) do { \
+        UINT64 _v = (v); \
+        if (_v >= stack_lo && _v < stack_hi) (v) = (UINT64)((INT64)_v + stack_delta); \
+    } while (0)
+    RELOCATE_STACK_PTR(child->Regs.rsp);
+    RELOCATE_STACK_PTR(child->Regs.rbp);
+    RELOCATE_STACK_PTR(child->Regs.rbx);
+    RELOCATE_STACK_PTR(child->Regs.r12);
+    RELOCATE_STACK_PTR(child->Regs.r13);
+    RELOCATE_STACK_PTR(child->Regs.r14);
+    RELOCATE_STACK_PTR(child->Regs.r15);
+#undef RELOCATE_STACK_PTR
+    return slot + 1;
+}
+
+static INT64 do_wait4(REGISTERS *regs, INT32 pid, UINT64 status_ptr, INT32 options,
+                      UINT64 rusage_ptr) {
+    PROCESS *self = &g_Procs[g_Current];
+    int self_pid = g_Current + 1;
+    if (status_ptr && !user_range_ok(status_ptr, 4)) return -EFAULT;
+    if (rusage_ptr && !user_range_ok(rusage_ptr, 144)) return -EFAULT;
+    int has_children = 0;
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        PROCESS *c = &g_Procs[i];
+        if (!c->Alive || (int)c->PPid != self_pid) continue;
+        if (pid > 0 && i + 1 != pid) continue;
+        has_children = 1;
+        if (c->Zombie) {
+            int st = c->ExitStatus;
+            int cpid = i + 1;
+            if (status_ptr) copy_to_user(status_ptr, &st, 4);
+            if (rusage_ptr) {
+                static const UINT8 zeros[144] = {0};
+                copy_to_user(rusage_ptr, zeros, sizeof(zeros));
+            }
+            c->Alive = 0;
+            c->Zombie = 0;
+            return cpid;
+        }
+    }
+    if (!has_children) return -ECHILD;
+    if (options & FBSD_WNOHANG) return 0;
+    self->Waiting = 1;
+    self->WaitPid = pid;
+    self->WaitStatusPtr = status_ptr;
+    self->WaitRusagePtr = rusage_ptr;
+    regs->rax = 0;
+    regs->rflags &= ~1ULL;
+    schedule_next(regs);
+    return SYSCALL_BLOCKED;
+}
+
+/* --- execve helpers -------------------------------------------------------- */
+
+static char g_ExecPath[256];
+static char g_ExecArgv[8][128];
+static char g_ExecEnvp[8][128];
+
+static UINT64 stack_push_string(UINT64 *sp, UINT64 limit, const char *s) {
+    int len = 0;
+    while (s[len] && len < 127) len++;
+    UINT64 n = (UINT64)len + 1;
+    if (*sp < limit + n) return 0;
+    *sp -= n;
+    char *dst = (char *)(*sp);
+    for (int i = 0; i <= len; i++) dst[i] = s[i];
+    return *sp;
+}
+
+static UINT64 setup_initial_stack(int slot, UINT64 entry, const char *path, int argc,
+                                  char args[][128], int envc, char envs[][128]) {
+    UINT64 top = slot_stack_top(slot);
+    UINT64 limit = top - USER_STACK_SIZE + 32;
+    UINT64 sp = top;
+    UINT64 argp[8];
+    UINT64 envp[8];
+    for (int i = 0; i < 8; i++) { argp[i] = 0; envp[i] = 0; }
+    UINT64 path_addr = stack_push_string(&sp, limit, path);
+    if (!path_addr) return 0;
+    for (int i = 0; i < argc; i++) {
+        argp[i] = stack_push_string(&sp, limit, args[i]);
+        if (!argp[i]) return 0;
+    }
+    for (int i = 0; i < envc; i++) {
+        envp[i] = stack_push_string(&sp, limit, envs[i]);
+        if (!envp[i]) return 0;
+    }
+    /* argc + argv[] + NULL + envp[] + NULL + 5 auxv pairs */
+    UINT64 words = 1 + (UINT64)(argc + 1) + (UINT64)(envc + 1) + 10;
+    if (sp < limit + words * 8) return 0;
+    UINT64 frame = (sp - words * 8) & ~15ULL;
+    UINT64 *w = (UINT64 *)frame;
+    *w++ = (UINT64)argc;
+    for (int i = 0; i < argc; i++) *w++ = argp[i];
+    *w++ = 0;
+    for (int i = 0; i < envc; i++) *w++ = envp[i];
+    *w++ = 0;
+    *w++ = FBSD_AT_PAGESZ; *w++ = 4096;
+    *w++ = FBSD_AT_ENTRY; *w++ = entry;
+    *w++ = FBSD_AT_EXECFN; *w++ = path_addr;
+    *w++ = FBSD_AT_PATCHWORK_BOOTINFO; *w++ = USER_INFO_ADDRESS;
+    *w++ = FBSD_AT_NULL; *w++ = 0;
+    return frame;
+}
+
+static int copy_string_array(UINT64 arr_ptr, char flat[][128], int max_count, int *count_out) {
+    *count_out = 0;
+    if (!arr_ptr) return 0;
+    for (int i = 0; i < max_count; i++) {
+        UINT64 ptr = 0;
+        int r = copy_from_user(&ptr, arr_ptr + (UINT64)i * 8, 8);
+        if (r < 0) return r;
+        if (ptr == 0) break;
+        r = copy_user_string(ptr, flat[i], 128);
+        if (r < 0) return r;
+        (*count_out)++;
+    }
+    return 0;
+}
+
+static INT64 do_execve(REGISTERS *regs, UINT64 path_ptr, UINT64 argv_ptr, UINT64 envp_ptr) {
+    PROCESS *self = &g_Procs[g_Current];
+    int r = copy_user_string(path_ptr, g_ExecPath, sizeof(g_ExecPath));
+    if (r < 0) return r;
+    int argc = 0, envc = 0;
+    r = copy_string_array(argv_ptr, g_ExecArgv, 8, &argc);
+    if (r < 0) return r;
+    r = copy_string_array(envp_ptr, g_ExecEnvp, 8, &envc);
+    if (r < 0) return r;
+
+    const UINT8 *data = 0;
+    UINT64 size = 0;
+    int writable = 0;
+    int node = vfs_lookup_path(self->Cwd, g_ExecPath, &data, &size, &writable);
+    if (node < 0) return node;
+    if (!data || size < sizeof(ELF64_EHDR)) return -ENOEXEC;
+    const ELF64_EHDR *hdr = (const ELF64_EHDR *)data;
+    if (hdr->e_ident[0] != 0x7F || hdr->e_ident[1] != 'E' ||
+        hdr->e_ident[2] != 'L' || hdr->e_ident[3] != 'F' ||
+        hdr->e_type != 3 || hdr->e_machine != 62) return -ENOEXEC;
+
+    for (int i = 0; i < VFS_MAX_FDS; i++) {
+        if (self->Fds[i].Used && (self->Fds[i].FdFlags & FBSD_FD_CLOEXEC)) {
+            vfs_close(self->Fds, i);
+        }
+    }
+    UINT64 base = slot_base(g_Current);
+    memset((void *)base, 0, USER_WINDOW_SIZE);
+    memset((void *)(USER_STACK_BASE + (UINT64)g_Current * USER_STACK_SIZE), 0, USER_STACK_SIZE);
+    UINT64 entry = load_elf_pie(data, size, base);
+    if (!entry) return -ENOEXEC;
+    UINT64 sp = setup_initial_stack(g_Current, entry, g_ExecPath, argc,
+                                    g_ExecArgv, envc, g_ExecEnvp);
+    if (!sp) return -E2BIG;
+    process_set_name(self, g_ExecPath);
+
+    memset(regs, 0, sizeof(*regs));
+    regs->rip = entry;
+    regs->rsp = sp;
+    regs->cs = 0x23;
+    regs->ss = 0x1B;
+    regs->rflags = 0x202;
+    regs->rax = 0;
+    return 0;
+}
+
+/* --- message and input extension syscalls ---------------------------------- */
+
+static INT64 sys_msg_send(INT32 target_pid, UINT64 data_ptr, UINT64 len) {
+    if (target_pid < 1 || target_pid > MAX_PROCESSES) return -ESRCH;
     PROCESS *target = &g_Procs[target_pid - 1];
-    if (!target->Alive || !data || len == 0 || len > MSG_BYTES) return -2;
-    if (target->Count >= INBOX_SIZE) return -1;
+    if (!target->Alive || target->Zombie) return -ESRCH;
+    if (len == 0 || len > MSG_BYTES) return -EINVAL;
+    if (!user_range_ok(data_ptr, len)) return -EFAULT;
+    if (target->Count >= INBOX_SIZE) return -EAGAIN;
     PMESSAGE *slot = &target->Inbox[target->Tail];
     slot->Len = (UINT32)len;
-    memcpy(slot->Data, data, (UINTN)len);
-    /* XMSG layout: Type, Win, Sender. Store the sender pid in Sender. */
+    copy_from_user(slot->Data, data_ptr, len);
     if (len >= 12) {
         UINT32 sender = (UINT32)(g_Current + 1);
         memcpy(slot->Data + 8, &sender, sizeof(sender));
@@ -601,76 +941,470 @@ static INT64 sys_msg_send(INT32 target_pid, const UINT8 *data, UINT64 len) {
     return 0;
 }
 
-static INT64 sys_msg_recv(UINT8 *data, UINT64 maxlen) {
+static INT64 sys_msg_recv(UINT64 data_ptr, UINT64 maxlen) {
     PROCESS *self = &g_Procs[g_Current];
     if (self->Count == 0) return 0;
+    if (maxlen > MSG_BYTES) maxlen = MSG_BYTES;
+    if (!user_range_ok(data_ptr, maxlen)) return -EFAULT;
     PMESSAGE *slot = &self->Inbox[self->Head];
     UINT64 n = slot->Len < maxlen ? slot->Len : maxlen;
-    if (data) {
-        memcpy(data, slot->Data, (UINTN)n);
-    }
+    copy_to_user(data_ptr, slot->Data, n);
     self->Head = (self->Head + 1) & (INBOX_SIZE - 1);
     self->Count--;
     return (INT64)n;
 }
 
-static INT64 sys_poll_input(INPUT_EVENT *out, UINT32 max_events) {
-    poll_ps2_bytes();
+static void process_set_name(PROCESS *p, const char *path) {
+    const char *base = path;
+    for (const char *s = path; *s; s++) {
+        if (*s == '/') base = s + 1;
+    }
+    int i = 0;
+    while (i < PROC_NAME_MAX - 1 && base[i]) {
+        p->Name[i] = base[i];
+        i++;
+    }
+    p->Name[i] = 0;
+}
+
+static INT64 sys_proc_list(UINT64 out_ptr, UINT32 max_count) {
+    if (max_count > MAX_PROCESSES) max_count = MAX_PROCESSES;
+    if (max_count > 0 && !user_range_ok(out_ptr, (UINT64)max_count * sizeof(PROC_INFO))) {
+        return -EFAULT;
+    }
     UINT32 count = 0;
-    while (count < max_events && g_EventCount > 0) {
-        out[count++] = g_EventQueue[g_EventHead];
-        g_EventHead = (g_EventHead + 1) & (EVENT_QUEUE_SIZE - 1);
-        g_EventCount--;
+    for (int i = 0; i < MAX_PROCESSES && count < max_count; i++) {
+        PROCESS *p = &g_Procs[i];
+        if (!p->Alive) continue;
+        PROC_INFO info;
+        memset(&info, 0, sizeof(info));
+        info.Pid = (UINT32)(i + 1);
+        info.PPid = p->PPid;
+        info.State = p->Zombie ? PROC_STATE_ZOMBIE :
+                     (p->Waiting ? PROC_STATE_WAITING : PROC_STATE_RUNNABLE);
+        info.Syscalls = p->Syscalls;
+        info.MemBytes = USER_WINDOW_SIZE + USER_STACK_SIZE;
+        memcpy(info.Name, p->Name, PROC_NAME_MAX);
+        if (copy_to_user(out_ptr + (UINT64)count * sizeof(PROC_INFO), &info, sizeof(info)) < 0) {
+            return -EFAULT;
+        }
+        count++;
     }
     return (INT64)count;
 }
 
-static INT64 spawn_program(const char *name);
+static INT64 sys_poll_input(UINT64 out_ptr, UINT32 max_events) {
+    poll_ps2_bytes();
+    if (max_events > 64) max_events = 64;
+    if (max_events > 0 && !user_range_ok(out_ptr, (UINT64)max_events * sizeof(INPUT_EVENT))) {
+        return -EFAULT;
+    }
+    UINT32 count = 0;
+    while (count < max_events && g_EventCount > 0) {
+        INPUT_EVENT ev = g_EventQueue[g_EventHead];
+        copy_to_user(out_ptr + (UINT64)count * sizeof(INPUT_EVENT), &ev, sizeof(INPUT_EVENT));
+        g_EventHead = (g_EventHead + 1) & (EVENT_QUEUE_SIZE - 1);
+        g_EventCount--;
+        count++;
+    }
+    return (INT64)count;
+}
+
+/* --- VFS syscall helpers --------------------------------------------------- */
+
+static int start_node_for_at(PROCESS *self, INT32 dirfd) {
+    if (dirfd == FBSD_AT_FDCWD) return self->Cwd;
+    if (dirfd < 0 || dirfd >= VFS_MAX_FDS || !self->Fds[dirfd].Used) return -EBADF;
+    if (self->Fds[dirfd].Type != VFD_NODE) return -ENOTDIR;
+    int node = self->Fds[dirfd].Node;
+    if (!vfs_node_is_dir(node)) return -ENOTDIR;
+    return node;
+}
+
+static INT64 sys_read(INT32 fd, UINT64 buf, UINT64 len) {
+    if (len == 0) return 0;
+    if (!user_range_ok(buf, len)) return -EFAULT;
+    PROCESS *self = &g_Procs[g_Current];
+    return vfs_read(self->Fds, fd, (UINT8 *)buf, len);
+}
+
+static INT64 sys_write(INT32 fd, UINT64 buf, UINT64 len) {
+    if (len == 0) return 0;
+    if (!user_range_ok(buf, len)) return -EFAULT;
+    PROCESS *self = &g_Procs[g_Current];
+    return vfs_write(self->Fds, fd, (const UINT8 *)buf, len);
+}
+
+static INT64 sys_open_common(PROCESS *self, INT32 dirfd, UINT64 path_ptr, int flags, int mode) {
+    char path[256];
+    int r = copy_user_string(path_ptr, path, sizeof(path));
+    if (r < 0) return r;
+    int start = start_node_for_at(self, dirfd);
+    if (start < 0) return start;
+    return vfs_open(self->Fds, start, path, flags, mode, self->Umask);
+}
+
+static INT64 sys_fstat_common(PROCESS *self, INT32 dirfd, UINT64 path_ptr, UINT64 st_ptr) {
+    char path[256];
+    int r = copy_user_string(path_ptr, path, sizeof(path));
+    if (r < 0) return r;
+    int start = start_node_for_at(self, dirfd);
+    if (start < 0) return start;
+    if (!user_range_ok(st_ptr, sizeof(FBSD_STAT))) return -EFAULT;
+    FBSD_STAT st;
+    r = vfs_fstatat_node(start, path, &st);
+    if (r < 0) return r;
+    copy_to_user(st_ptr, &st, sizeof(st));
+    return 0;
+}
+
+static INT64 sys_mkdir_common(PROCESS *self, INT32 dirfd, UINT64 path_ptr, int mode) {
+    char path[256];
+    int r = copy_user_string(path_ptr, path, sizeof(path));
+    if (r < 0) return r;
+    int start = start_node_for_at(self, dirfd);
+    if (start < 0) return start;
+    return vfs_mkdir(self->Fds, start, path, mode, self->Umask);
+}
+
+static INT64 sys_unlink_common(PROCESS *self, INT32 dirfd, UINT64 path_ptr) {
+    char path[256];
+    int r = copy_user_string(path_ptr, path, sizeof(path));
+    if (r < 0) return r;
+    int start = start_node_for_at(self, dirfd);
+    if (start < 0) return start;
+    return vfs_unlink(self->Fds, start, path);
+}
+
+static INT64 sys_rmdir_common(PROCESS *self, INT32 dirfd, UINT64 path_ptr) {
+    char path[256];
+    int r = copy_user_string(path_ptr, path, sizeof(path));
+    if (r < 0) return r;
+    int start = start_node_for_at(self, dirfd);
+    if (start < 0) return start;
+    return vfs_rmdir(self->Fds, start, path);
+}
+
+static INT64 sys_rename_common(PROCESS *self, INT32 olddirfd, UINT64 old_ptr,
+                               INT32 newdirfd, UINT64 new_ptr) {
+    char opath[256], npath[256];
+    int r = copy_user_string(old_ptr, opath, sizeof(opath));
+    if (r < 0) return r;
+    r = copy_user_string(new_ptr, npath, sizeof(npath));
+    if (r < 0) return r;
+    int oldstart = start_node_for_at(self, olddirfd);
+    if (oldstart < 0) return oldstart;
+    int newstart = start_node_for_at(self, newdirfd);
+    if (newstart < 0) return newstart;
+    return vfs_rename(self->Fds, oldstart, opath, newstart, npath);
+}
+
+/* --- main syscall dispatch ------------------------------------------------- */
 
 static INT64 syscall_dispatch(REGISTERS *regs) {
     UINT64 number = regs->rax;
+    UINT64 a1 = regs->rdi, a2 = regs->rsi, a3 = regs->rdx;
+    UINT64 a4 = regs->r10, a5 = regs->r8, a6 = regs->r9;
+    (void)a5; (void)a6;
+    PROCESS *self = &g_Procs[g_Current];
+    self->Syscalls++;
+
     switch (number) {
-        case SYS_POLL_INPUT:
-            return sys_poll_input((INPUT_EVENT *)regs->rdi, (UINT32)regs->rsi);
-        case SYS_SLEEP:
-            poll_ps2_bytes();
-            return 0; /* the interrupt handler switches to the next process */
-        case SYS_MSG_SEND:
-            return sys_msg_send((INT32)regs->rdi, (const UINT8 *)regs->rsi, regs->rdx);
-        case SYS_MSG_RECV:
-            return sys_msg_recv((UINT8 *)regs->rdi, regs->rsi);
-        case SYS_GETPID:
-            return g_Current + 1;
-        case SYS_SPAWN: {
-            const char *name = (const char *)regs->rdi;
-            if ((UINT64)name < USER_WINDOW_BASE || (UINT64)name >= USER_MEMORY_END) return -2;
-            char buf[64];
-            UINTN i = 0;
-            while (i + 1 < sizeof(buf) && name[i]) {
-                if ((UINT64)(name + i) >= USER_MEMORY_END) return -2;
-                buf[i] = name[i];
-                i++;
-            }
-            buf[i] = 0;
-            return spawn_program(buf);
+        case FBSD_SYS_exit:
+            do_exit(regs, (int)a1);
+            return SYSCALL_BLOCKED;
+        case FBSD_SYS_fork:
+            return do_fork(regs);
+        case FBSD_SYS_read:
+            return sys_read((INT32)a1, a2, a3);
+        case FBSD_SYS_write:
+            return sys_write((INT32)a1, a2, a3);
+        case FBSD_SYS_open:
+            return sys_open_common(self, FBSD_AT_FDCWD, a1, (int)a2, (int)a3);
+        case FBSD_SYS_openat:
+            return sys_open_common(self, (INT32)a1, a2, (int)a3, (int)a4);
+        case FBSD_SYS_close:
+            return vfs_close(self->Fds, (int)a1);
+        case FBSD_SYS_wait4:
+            return do_wait4(regs, (INT32)a1, a2, (INT32)a3, a4);
+        case FBSD_SYS_unlink:
+            return sys_unlink_common(self, FBSD_AT_FDCWD, a1);
+        case FBSD_SYS_chdir: {
+            char path[256];
+            int r = copy_user_string(a1, path, sizeof(path));
+            if (r < 0) return r;
+            int node = -1;
+            r = vfs_chdir_node(self->Cwd, path, &node);
+            if (r < 0) return r;
+            self->Cwd = node;
+            return 0;
         }
+        case FBSD_SYS_fchdir: {
+            INT32 fd = (INT32)a1;
+            if (fd < 0 || fd >= VFS_MAX_FDS || !self->Fds[fd].Used) return -EBADF;
+            if (self->Fds[fd].Type != VFD_NODE || !vfs_node_is_dir(self->Fds[fd].Node)) {
+                return -ENOTDIR;
+            }
+            self->Cwd = self->Fds[fd].Node;
+            return 0;
+        }
+        case FBSD_SYS_chmod: {
+            char path[256];
+            int r = copy_user_string(a1, path, sizeof(path));
+            if (r < 0) return r;
+            return vfs_chmod_node(self->Cwd, path, (int)a2);
+        }
+        case FBSD_SYS_fchmod:
+            return vfs_fchmod(self->Fds, (int)a1, (int)a2);
+        case FBSD_SYS_break:
+            return 0;
+        case FBSD_SYS_getpid:
+            return g_Current + 1;
+        case FBSD_SYS_getppid:
+            return (INT64)self->PPid;
+        case FBSD_SYS_getuid:
+        case FBSD_SYS_geteuid:
+        case FBSD_SYS_getgid:
+        case FBSD_SYS_getegid:
+            return 0;
+        case FBSD_SYS_access: {
+            char path[256];
+            int r = copy_user_string(a1, path, sizeof(path));
+            if (r < 0) return r;
+            int node = vfs_lookup(self->Cwd, path);
+            return node < 0 ? node : 0;
+        }
+        case FBSD_SYS_sync:
+        case FBSD_SYS_fdatasync:
+            return 0;
+        case FBSD_SYS_kill: {
+            INT32 pid = (INT32)a1;
+            INT32 sig = (INT32)a2;
+            if (pid < 1 || pid > MAX_PROCESSES) return -ESRCH;
+            int index = pid - 1;
+            PROCESS *t = &g_Procs[index];
+            if (!t->Alive || t->Zombie) return -ESRCH;
+            if (sig == 0) return 0;
+            if (sig == 9 || sig == 15) {
+                if (index == g_Current) {
+                    terminate_process(index, sig & 0x7f, regs);
+                    return SYSCALL_BLOCKED;
+                }
+                terminate_process(index, sig & 0x7f, 0);
+            }
+            return 0;
+        }
+        case FBSD_SYS_dup:
+            return vfs_dup(self->Fds, (int)a1, 0);
+        case FBSD_SYS_dup2:
+            return vfs_dup2(self->Fds, (int)a1, (int)a2);
+        case FBSD_SYS_fcntl: {
+            INT32 fd = (INT32)a1;
+            INT32 cmd = (INT32)a2;
+            UINT64 arg = a3;
+            if (fd < 0 || fd >= VFS_MAX_FDS || !self->Fds[fd].Used) return -EBADF;
+            VFILE *f = &self->Fds[fd];
+            if (cmd == FBSD_F_DUPFD) return vfs_dup(self->Fds, fd, (int)arg);
+            if (cmd == FBSD_F_DUP2FD) return vfs_dup2(self->Fds, fd, (int)arg);
+            if (cmd == FBSD_F_GETFD) return f->FdFlags & FBSD_FD_CLOEXEC;
+            if (cmd == FBSD_F_SETFD) {
+                if (arg & FBSD_FD_CLOEXEC) f->FdFlags |= FBSD_FD_CLOEXEC;
+                else f->FdFlags &= ~FBSD_FD_CLOEXEC;
+                return 0;
+            }
+            if (cmd == FBSD_F_GETFL) return (INT64)f->Flags;
+            if (cmd == FBSD_F_SETFL) {
+                f->Flags = (f->Flags & ~(UINT32)(FBSD_O_APPEND | FBSD_O_NONBLOCK)) |
+                          ((UINT32)arg & (FBSD_O_APPEND | FBSD_O_NONBLOCK));
+                return 0;
+            }
+            return -EINVAL;
+        }
+        case FBSD_SYS_ioctl: {
+            INT32 fd = (INT32)a1;
+            if (fd < 0 || fd >= VFS_MAX_FDS || !self->Fds[fd].Used) return -EBADF;
+            if (a2 == FBSD_TIOCGWINSZ) {
+                if (!user_range_ok(a3, sizeof(FBSD_WINSIZE))) return -EFAULT;
+                FBSD_WINSIZE ws;
+                memset(&ws, 0, sizeof(ws));
+                ws.ws_row = 24;
+                ws.ws_col = 80;
+                copy_to_user(a3, &ws, sizeof(ws));
+                return 0;
+            }
+            return -ENOTTY;
+        }
+        case FBSD_SYS_execve:
+            return do_execve(regs, a1, a2, a3);
+        case FBSD_SYS_umask: {
+            UINT32 old = self->Umask;
+            if (a1 <= 0777) self->Umask = (UINT32)a1;
+            return (INT64)old;
+        }
+        case FBSD_SYS_getpgrp:
+        case FBSD_SYS_setsid:
+            return g_Current + 1;
+        case FBSD_SYS_gettimeofday: {
+            if (a1) {
+                if (!user_range_ok(a1, sizeof(FBSD_TIMEVAL))) return -EFAULT;
+                FBSD_TIMEVAL tv;
+                tv.tv_sec = 1700000000LL + (INT64)(g_ClockTicks / 100);
+                tv.tv_usec = (INT64)((g_ClockTicks % 100) * 10000);
+                copy_to_user(a1, &tv, sizeof(tv));
+            }
+            if (a2) {
+                if (!user_range_ok(a2, 8)) return -EFAULT;
+                UINT64 z[1] = {0};
+                copy_to_user(a2, z, 8);
+            }
+            return 0;
+        }
+        case FBSD_SYS_clock_gettime: {
+            if (!user_range_ok(a2, sizeof(FBSD_TIMESPEC))) return -EFAULT;
+            FBSD_TIMESPEC ts;
+            ts.tv_sec = 1700000000LL + (INT64)(g_ClockTicks / 100);
+            ts.tv_nsec = (INT64)((g_ClockTicks % 100) * 10000000ULL);
+            copy_to_user(a2, &ts, sizeof(ts));
+            return 0;
+        }
+        case FBSD_SYS_nanosleep:
+            if (a1 && !user_range_ok(a1, sizeof(FBSD_TIMESPEC))) return -EFAULT;
+            return 0;
+        case FBSD_SYS_issetugid:
+            return 0;
+        case FBSD_SYS_rename: {
+            char opath[256], npath[256];
+            int r = copy_user_string(a1, opath, sizeof(opath));
+            if (r < 0) return r;
+            r = copy_user_string(a2, npath, sizeof(npath));
+            if (r < 0) return r;
+            return vfs_rename(self->Fds, self->Cwd, opath, self->Cwd, npath);
+        }
+        case FBSD_SYS_mkdir:
+            return sys_mkdir_common(self, FBSD_AT_FDCWD, a1, (int)a2);
+        case FBSD_SYS_rmdir:
+            return sys_rmdir_common(self, FBSD_AT_FDCWD, a1);
+        case FBSD_SYS___getcwd: {
+            if (!user_range_ok(a1, a2)) return -EFAULT;
+            char cwd[256];
+            int r = vfs_getcwd_node(self->Cwd, cwd, sizeof(cwd));
+            if (r < 0) return r;
+            UINT64 len = 0;
+            while (cwd[len]) len++;
+            len++;
+            if (len > a2) return -EINVAL;
+            copy_to_user(a1, cwd, len);
+            return 0;
+        }
+        case FBSD_SYS_sched_yield:
+            poll_ps2_bytes();
+            regs->rax = 0;
+            regs->rflags &= ~1ULL;
+            schedule_next(regs);
+            return SYSCALL_BLOCKED;
+        case FBSD_SYS_pread: {
+            if (a3 && !user_range_ok(a2, a3)) return -EFAULT;
+            return vfs_pread(self->Fds, (int)a1, (UINT8 *)a2, a3, (INT64)a4);
+        }
+        case FBSD_SYS_pwrite: {
+            if (a3 && !user_range_ok(a2, a3)) return -EFAULT;
+            return vfs_pwrite(self->Fds, (int)a1, (const UINT8 *)a2, a3, (INT64)a4);
+        }
+        case FBSD_SYS_mmap:
+            return -ENOMEM;
+        case FBSD_SYS_lseek:
+            return vfs_lseek(self->Fds, (int)a1, (INT64)a2, (int)a3);
+        case FBSD_SYS_truncate: {
+            char path[256];
+            int r = copy_user_string(a1, path, sizeof(path));
+            if (r < 0) return r;
+            return vfs_truncate_node(self->Cwd, path, (INT64)a2);
+        }
+        case FBSD_SYS_ftruncate:
+            return vfs_ftruncate(self->Fds, (int)a1, (INT64)a2);
+        case FBSD_SYS_pipe2: {
+            if (!user_range_ok(a1, 8)) return -EFAULT;
+            int out[2];
+            int r = vfs_pipe(self->Fds, out, (int)a2);
+            if (r < 0) return r;
+            copy_to_user(a1, out, 8);
+            return 0;
+        }
+        case FBSD_SYS_fstat: {
+            if (!user_range_ok(a2, sizeof(FBSD_STAT))) return -EFAULT;
+            FBSD_STAT st;
+            int r = vfs_fstat(self->Fds, (int)a1, &st);
+            if (r < 0) return r;
+            copy_to_user(a2, &st, sizeof(st));
+            return 0;
+        }
+        case FBSD_SYS_fstatat:
+            return sys_fstat_common(self, (INT32)a1, a2, a3);
+        case FBSD_SYS_getdirentries: {
+            if (!user_range_ok(a2, a3)) return -EFAULT;
+            INT64 base = 0;
+            INT64 r = vfs_getdirentries(self->Fds, (int)a1, (UINT8 *)a2, a3, &base);
+            if (r < 0) return r;
+            if (a4) {
+                if (!user_range_ok(a4, 8)) return -EFAULT;
+                copy_to_user(a4, &base, 8);
+            }
+            return r;
+        }
+        case FBSD_SYS_getrandom: {
+            if (!user_range_ok(a1, a2)) return -EFAULT;
+            UINT32 x = (UINT32)(g_ClockTicks * 2654435761u) ^ 0xA341316Cu;
+            UINT64 done = 0;
+            while (done < a2) {
+                UINT8 chunk[64];
+                UINT64 n = a2 - done;
+                if (n > sizeof(chunk)) n = sizeof(chunk);
+                for (UINT64 i = 0; i < n; i++) {
+                    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                    chunk[i] = (UINT8)x;
+                }
+                copy_to_user(a1 + done, chunk, n);
+                done += n;
+            }
+            return (INT64)a2;
+        }
+        /* PatchworkOS GUI extension syscalls. */
+        case SYS_PATCHWORK_MSG_SEND:
+            return sys_msg_send((INT32)a1, a2, a3);
+        case SYS_PATCHWORK_MSG_RECV:
+            return sys_msg_recv(a1, a2);
+        case SYS_PATCHWORK_POLL_INPUT:
+            return sys_poll_input(a1, (UINT32)a2);
+        case SYS_PATCHWORK_SPAWN: {
+            char path[256];
+            int r = copy_user_string(a1, path, sizeof(path));
+            if (r < 0) return r;
+            return spawn_program(path);
+        }
+        case SYS_PATCHWORK_PROC_LIST:
+            return sys_proc_list(a1, (UINT32)a2);
         default:
-            return -1;
+            return -ENOSYS;
+    }
+}
+
+void syscall_handler(REGISTERS *regs) {
+    poll_ps2_bytes();
+    g_ClockTicks++;
+    INT64 ret = syscall_dispatch(regs);
+    if (ret == SYSCALL_BLOCKED) return;
+    if (ret < 0) {
+        regs->rax = (UINT64)(-ret);
+        regs->rflags |= 1ULL;
+    } else {
+        regs->rax = (UINT64)ret;
+        regs->rflags &= ~1ULL;
     }
 }
 
 void interrupt_handler(REGISTERS *regs) {
     if (regs->vector == 0x80) {
-        UINT64 number = regs->rax;
-        if (number == SYS_EXIT) {
-            PROCESS *self = &g_Procs[g_Current];
-            self->Alive = 0;
-            self->Head = self->Tail = self->Count = 0;
-            schedule_next(regs);
-            return;
-        }
-        regs->rax = (UINT64)syscall_dispatch(regs);
-        if (number == SYS_SLEEP) schedule_next(regs);
+        syscall_handler(regs);
         return;
     }
 
@@ -721,8 +1455,9 @@ static UINT64 load_elf_pie(const UINT8 *elf, UINT64 size, UINT64 base) {
     const ELF64_EHDR *header = (const ELF64_EHDR *)elf;
     if (header->e_ident[0] != 0x7F || header->e_ident[1] != 'E' ||
         header->e_ident[2] != 'L' || header->e_ident[3] != 'F' ||
+        (header->e_ident[7] != 9 && header->e_ident[7] != 0) ||
         header->e_type != 3 || header->e_machine != 62 || header->e_phoff == 0) {
-        return 0;
+        return 0; /* FreeBSD ELFOSABI (9) or SysV (0), PIE x86_64 */
     }
     if (header->e_phoff > size || header->e_phentsize != sizeof(ELF64_PHDR) ||
         (UINT64)header->e_phnum > (size - header->e_phoff) / sizeof(ELF64_PHDR)) {
@@ -787,27 +1522,49 @@ static int slot_stack_ok(int slot) {
     return slot >= 0 && slot < MAX_PROCESSES;
 }
 
-/* Load a program from ramdisk.tar into process slot and mark it alive. */
-static int load_program(int slot, const char *name) {
+/* Load a program from the VFS into a process slot and mark it alive. */
+static int load_program_file(int slot, const char *path, UINT32 ppid, int open_stdio) {
     if (!slot_stack_ok(slot)) return 0;
+    const UINT8 *data = 0;
+    UINT64 size = 0;
+    int writable = 0;
+    int node = vfs_lookup_path(0, path, &data, &size, &writable);
+    if (node < 0 || !data || size == 0) return 0;
     g_Procs[slot].Alive = 0;
-    UINT64 offset = 0, size = 0;
-    if (!find_in_ramdisk(g_Ramdisk, g_RamdiskSize, name, &offset, &size)) return 0;
     UINT64 base = slot_base(slot);
     memset((void *)base, 0, USER_WINDOW_SIZE);
     memset((void *)(USER_STACK_BASE + (UINT64)slot * USER_STACK_SIZE), 0, USER_STACK_SIZE);
-    UINT64 entry = load_elf_pie(g_Ramdisk + offset, size, base);
+    UINT64 entry = load_elf_pie(data, size, base);
     if (!entry) return 0;
 
     PROCESS *p = &g_Procs[slot];
     memset(p, 0, sizeof(*p));
     p->Alive = 1;
-    p->Regs.rip = entry;
-    p->Regs.cs = 0x1B;
+    p->PPid = ppid;
+    process_set_name(p, path);
+    p->Cwd = 0;
+    p->Umask = 022;
+    p->Regs.cs = 0x23;
+    p->Regs.ss = 0x1B;
     p->Regs.rflags = 0x202;
-    p->Regs.rsp = slot_stack_top(slot);
-    p->Regs.ss = 0x23;
-    p->Regs.rdi = USER_INFO_ADDRESS;
+
+    static char args[1][128];
+    int len = 0;
+    while (path[len] && len < 127) { args[0][len] = path[len]; len++; }
+    args[0][len] = 0;
+    static char envs[4][128] = {
+        "PATH=/bin:/sbin:/usr/bin",
+        "HOME=/",
+        "TERM=xterm",
+        "USER=root"
+    };
+    UINT64 sp = setup_initial_stack(slot, entry, path, 1, args, 4, envs);
+    if (!sp) return 0;
+    p->Regs.rip = entry;
+    p->Regs.rsp = sp;
+    p->Regs.rdi = 0;
+    p->Regs.rax = 0;
+    if (open_stdio) process_open_stdio(p);
     return 1;
 }
 
@@ -817,36 +1574,38 @@ static int name_equal(const char *a, const char *b) {
 }
 
 /* Put a new program into the first free slot (slots 0 and 1 are X and wm).
- * Only client programs can be spawned, not X, wm or the kernel.
- * Returns the new pid, or a negative value if no slot or load failed. */
+ * Only client programs can be spawned, not X, wm or the kernel. */
 static INT64 spawn_program(const char *name) {
-    static const char *const allowed[] = { "bin/xterm", "bin/sh", "bin/gears" };
+    static const char *const allowed[] = {
+        "bin/xterm", "bin/sh", "bin/gears",
+        "/bin/xterm", "/bin/sh", "/bin/gears"
+    };
     int allowed_name = 0;
     for (UINTN i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
         if (name_equal(name, allowed[i])) allowed_name = 1;
     }
-    if (!allowed_name) return -2;
+    if (!allowed_name) return -EACCES;
     int slot = -1;
     for (int i = 2; i < MAX_PROCESSES; i++) {
         if (!g_Procs[i].Alive) { slot = i; break; }
     }
-    if (slot < 0) return -3;
-    if (!load_program(slot, name)) return -2;
+    if (slot < 0) return -EAGAIN;
+    if (!load_program_file(slot, name, 0, 1)) return -ENOENT;
     return slot + 1;
 }
 
 static void enter_userspace(UINT64 entry, UINT64 info, UINT64 stack_top) {
     __asm__ __volatile__(
         "cli\n\t"
-        "movw $0x23, %%ax\n\t"
+        "movw $0x1B, %%ax\n\t"
         "movw %%ax, %%ds\n\t"
         "movw %%ax, %%es\n\t"
         "movw %%ax, %%fs\n\t"
         "movw %%ax, %%gs\n\t"
-        "pushq $0x23\n\t"
+        "pushq $0x1B\n\t"
         "pushq %0\n\t"
         "pushq $0x2\n\t"
-        "pushq $0x1B\n\t"
+        "pushq $0x23\n\t"
         "pushq %1\n\t"
         "movq %2, %%rdi\n\t"
         "xorq %%rbp, %%rbp\n\t"
@@ -896,7 +1655,8 @@ void kernel_main(const BOOT_INFO *boot_info) {
 
     gdt_init();
     idt_init();
-    serial_puts("kernel: gdt/idt ok\n");
+    syscall_init();
+    serial_puts("kernel: gdt/idt/syscall ok\n");
 
     /* Clear all user program windows, stacks and the boot info page. */
     memset((void *)USER_WINDOW_BASE, 0, USER_MEMORY_END - USER_WINDOW_BASE);
@@ -922,11 +1682,13 @@ void kernel_main(const BOOT_INFO *boot_info) {
 
     g_Ramdisk = (const UINT8 *)info.RamdiskBase;
     g_RamdiskSize = info.RamdiskSize;
+    vfs_init(g_Ramdisk, g_RamdiskSize);
+    serial_puts("kernel: vfs ok (/bin, /dev, /etc, /tmp, /home)\n");
 
     /* Slot 0 is X, slot 1 is wm. Start X first, with wm and one xterm ready. */
-    static const char *const boot_names[2] = { "bin/X", "bin/wm" };
+    static const char *const boot_names[2] = { "/bin/X", "/bin/wm" };
     for (int slot = 0; slot < 2; slot++) {
-        if (!load_program(slot, boot_names[slot])) {
+        if (!load_program_file(slot, boot_names[slot], 0, 1)) {
             serial_puts("kernel: cannot load ");
             serial_puts(boot_names[slot]);
             serial_puts("\n");
@@ -938,15 +1700,15 @@ void kernel_main(const BOOT_INFO *boot_info) {
         serial_hex(slot_base(slot));
         serial_puts("\n");
     }
-    if (load_program(2, "bin/xterm")) {
-        serial_puts("kernel: loaded bin/xterm at ");
+    if (load_program_file(2, "/bin/xterm", 0, 1)) {
+        serial_puts("kernel: loaded /bin/xterm at ");
         serial_hex(slot_base(2));
         serial_puts("\n");
     } else {
-        serial_puts("kernel: cannot load initial bin/xterm\n");
+        serial_puts("kernel: cannot load initial /bin/xterm\n");
     }
 
     g_Current = 0;
-    serial_puts("kernel: starting bin/X\n");
+    serial_puts("kernel: starting /bin/X\n");
     enter_userspace(g_Procs[0].Regs.rip, USER_INFO_ADDRESS, g_Procs[0].Regs.rsp);
 }
