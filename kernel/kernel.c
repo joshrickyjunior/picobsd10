@@ -1687,8 +1687,8 @@ void kernel_main(const BOOT_INFO *boot_info) {
     vfs_init(g_Ramdisk, g_RamdiskSize);
     serial_puts("kernel: vfs ok (/bin, /dev, /etc, /tmp, /home)\n");
 
-    /* Bring up the QCA6174 PCIe wireless adapter, load its firmware from the
-     * ramdisk through the VFS and start the wlan0 interface. */
+    /* Bring up the QCA6174 PCIe wireless adapter: load firmware and board
+     * data from the ramdisk, download them with BMI and boot the firmware. */
     {
         int qr = qca6174_init();
         if (qr == 0) {
@@ -1701,12 +1701,23 @@ void kernel_main(const BOOT_INFO *boot_info) {
                 qca6174_info(&qs);
                 serial_puts("kernel: QCA6174 firmware loaded, size=");
                 serial_hex(qs.FirmwareSize);
-                serial_puts(qs.BoardLoaded ? " board loaded\n"
-                                           : " board missing\n");
+                serial_puts(qs.BoardLoaded ? " board loaded, size="
+                                           : " board missing, size=");
+                serial_hex(qs.BoardSize);
+                serial_puts("\n");
                 if (qca6174_iface_up() == 0) {
+                    qca6174_info(&qs);
+                    serial_puts("kernel: QCA6174 firmware booted, target=");
+                    serial_hex(qs.TargetVersion);
+                    serial_puts("\n");
                     serial_puts("kernel: QCA6174 wlan0 interface started\n");
                 } else {
-                    serial_puts("kernel: QCA6174 wlan0 interface failed\n");
+                    qca6174_info(&qs);
+                    serial_puts("kernel: QCA6174 bring-up failed at stage ");
+                    serial_hex(qs.BringUpStage);
+                    serial_puts(", target=");
+                    serial_hex(qs.TargetVersion);
+                    serial_puts("\n");
                 }
             } else {
                 serial_puts("kernel: QCA6174 firmware missing in ramdisk\n");
