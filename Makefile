@@ -28,13 +28,20 @@ MKRAMDISK = $(BUILD_DIR)/mkramdisk
 OVMF_CODE ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 
+# QCA6174 passthrough: PCI address, IOMMU group and VFIO group device.
+QCA_PCI ?= 02:00.0
+QCA_GROUP ?= 11
+QCA_SYSFS = /sys/bus/pci/devices/0000:$(QCA_PCI)
+QCA_VFIO = /dev/vfio/$(QCA_GROUP)
+
 USER_ELFS = $(BUILD_DIR)/X.ELF $(BUILD_DIR)/wm.ELF $(BUILD_DIR)/xterm.ELF \
             $(BUILD_DIR)/sh.ELF $(BUILD_DIR)/gears.ELF \
             $(BUILD_DIR)/ps.ELF $(BUILD_DIR)/top.ELF
 
 USER_HDRS = include/bootinfo.h include/fbsd.h include/xproto.h \
             userspace/lib.h userspace/libc.h userspace/libX11.h userspace/user.ld
-KERNEL_OBJS = $(BUILD_DIR)/kernel_start.o $(BUILD_DIR)/kernel.o $(BUILD_DIR)/vfs.o
+KERNEL_OBJS = $(BUILD_DIR)/kernel_start.o $(BUILD_DIR)/kernel.o $(BUILD_DIR)/vfs.o \
+              $(BUILD_DIR)/qca6174.o
 ELFBRAND = $(BUILD_DIR)/elfbrand
 
 all: $(BOOT_EFI)
@@ -88,6 +95,10 @@ $(BUILD_DIR)/vfs.o: kernel/vfs.c kernel/vfs.h include/bootinfo.h include/fbsd.h
 	@mkdir -p $(BUILD_DIR)
 	$(KERNEL_CC) $(KERNEL_CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/qca6174.o: kernel/qca6174.c kernel/qca6174.h include/bootinfo.h include/fbsd.h
+	@mkdir -p $(BUILD_DIR)
+	$(KERNEL_CC) $(KERNEL_CFLAGS) -c $< -o $@
+
 $(KERNEL_ELF): $(KERNEL_OBJS) kernel/kernel.ld
 	$(LD) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
 	@echo "✅ Kernel: $(KERNEL_ELF)"
@@ -120,9 +131,37 @@ $(BOOT_EFI): $(BUILD_DIR)/bootx64.o
 	$(BOOT_CC) $(BOOT_CFLAGS) $(BOOT_LDFLAGS) $< -o $@
 	@echo "✅ Bootloader: $(BOOT_EFI)"
 
+# --- QCA6174 passthrough (needs root) ---------------------------------------
+# Detach the QCA6174 from ath10k_pci and bind it to vfio-pci so QEMU can
+# forward the real card to PatchworkOS.
+vfio-bind:
+	@test -d $(QCA_SYSFS) || { echo "❌ QCA6174 at 0000:$(QCA_PCI) not found"; exit 1; }
+	@modprobe vfio-pci 2>/dev/null || true
+	@drv=$$(basename $$(readlink -f $(QCA_SYSFS)/driver 2>/dev/null) 2>/dev/null); \
+	if [ "$$drv" != "vfio-pci" ]; then \
+		if [ -n "$$drv" ]; then echo 0000:$(QCA_PCI) > $(QCA_SYSFS)/driver/unbind; fi; \
+		echo vfio-pci > $(QCA_SYSFS)/driver_override; \
+		echo 0000:$(QCA_PCI) > /sys/bus/pci/drivers/vfio-pci/bind; \
+	fi
+	@chmod 666 $(QCA_VFIO)
+	@echo "✅ QCA6174 at 0000:$(QCA_PCI) bound to vfio-pci (group $(QCA_GROUP))"
+
+vfio-unbind:
+	@modprobe ath10k_pci 2>/dev/null || true
+	@if [ -e /sys/bus/pci/drivers/vfio-pci/0000:$(QCA_PCI) ]; then \
+		echo 0000:$(QCA_PCI) > /sys/bus/pci/drivers/vfio-pci/unbind; \
+	fi
+	@if [ -e $(QCA_SYSFS)/driver_override ]; then echo > $(QCA_SYSFS)/driver_override; fi
+	@echo 0000:$(QCA_PCI) > /sys/bus/pci/drivers_probe
+	@echo "✅ QCA6174 at 0000:$(QCA_PCI) returned to ath10k_pci"
+
 # --- Run in QEMU -------------------------------------------------------------
 # QEMU's vvfat driver shows build/efi as the EFI system disk.
+# The QCA6174 is passed through with vfio-pci when its VFIO group exists.
+# If it is not bound yet, ask for root and run 'make vfio-bind' first.
 run: $(BOOT_EFI)
+	@if [ ! -e $(QCA_VFIO) ]; then sudo $(MAKE) --no-print-directory vfio-bind; fi
+	@test -e $(QCA_VFIO) || { echo "❌ $(QCA_VFIO) missing; QCA6174 passthrough unavailable"; exit 1; }
 	mkdir -p $(BUILD_DIR)/efi/EFI/BOOT
 	cp $(BOOT_EFI) $(BUILD_DIR)/efi/EFI/BOOT/BOOTX64.EFI
 	cp $(OVMF_VARS) $(BUILD_DIR)/OVMF_VARS.fd
@@ -131,9 +170,11 @@ run: $(BOOT_EFI)
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,format=raw,file=$(BUILD_DIR)/OVMF_VARS.fd \
 		-drive file=fat:rw:$(BUILD_DIR)/efi,format=raw,if=ide \
+		-device vfio-pci,host=$(QCA_PCI) \
 		-net none
+	@if [ -e $(QCA_VFIO) ]; then sudo $(MAKE) --no-print-directory vfio-unbind; fi
 
 clean:
 	rm -rf $(BUILD_DIR)
 
-.PHONY: all run clean
+.PHONY: all run clean vfio-bind vfio-unbind

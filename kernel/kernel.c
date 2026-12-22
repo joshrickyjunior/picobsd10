@@ -11,6 +11,7 @@
 #include "../include/bootinfo.h"
 #include "../include/fbsd.h"
 #include "vfs.h"
+#include "qca6174.h"
 
 #define PAGE_SIZE_2M 0x200000ULL
 #define IDENTITY_MAP_LIMIT 0x100000000ULL
@@ -1662,6 +1663,20 @@ void kernel_main(const BOOT_INFO *boot_info) {
     memset((void *)USER_WINDOW_BASE, 0, USER_MEMORY_END - USER_WINDOW_BASE);
 
     ps2_initialize();
+
+    /* Bring up the QCA6174 PCIe wireless adapter, if a slot holds one. */
+    {
+        int qr = qca6174_init();
+        if (qr == 0) {
+            UINT64 qi[6];
+            qca6174_info(qi);
+            serial_puts("kernel: QCA6174 wireless found, chip id=");
+            serial_hex(qi[4]);
+            serial_puts("\n");
+        } else {
+            serial_puts("kernel: QCA6174 wireless not found\n");
+        }
+    }
     serial_puts(g_MouseAvailable ? "kernel: mouse available\n"
                                  : "kernel: mouse not available\n");
 
