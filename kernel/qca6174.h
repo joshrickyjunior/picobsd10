@@ -6,8 +6,8 @@
 #include "../include/bootinfo.h"
 
 /* Firmware files in the ramdisk, seen through the VFS after vfs_init(). */
-#define QCA6174_FW_FIRMWARE_PATH "/firmware/qca6174/firmware-6.bin"
-#define QCA6174_FW_BOARD_PATH    "/firmware/qca6174/board.bin"
+#define QCA6174_FW_FIRMWARE_PATH "/lib/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin"
+#define QCA6174_FW_BOARD_PATH    "/lib/firmware/ath10k/QCA6174/hw3.0/board-2.bin"
 
 /* Driver status, filled by qca6174_info(). */
 typedef struct {
@@ -16,14 +16,16 @@ typedef struct {
     UINT32 Subsystem;        /* Subsystem vendor and device ID. */
     UINT64 Bar0;             /* BAR0 base address (kernel direct map). */
     UINT32 Irq;              /* PCI interrupt line. */
-    UINT32 ChipId;           /* CHIP_ID register from BAR0. */
+    UINT32 ChipId;           /* CHIP_ID register from BAR0 (offset 0xf0). */
     UINT32 Command;          /* PCI command register after enable. */
     UINT32 FirmwareLoaded;   /* 1 when the firmware image is accepted. */
     UINT32 FirmwareSize;     /* Size of the firmware image in bytes. */
     UINT32 FirmwareChecksum; /* FNV-1a checksum of the firmware image. */
     UINT32 BoardLoaded;      /* 1 when board data is accepted. */
     UINT32 BoardSize;        /* Size of the board data in bytes. */
-    UINT32 InterfaceUp;      /* 1 when wlan0 bring-up has started. */
+    UINT32 TargetVersion;    /* BMI target version (0x05030000 = hw3.2). */
+    UINT32 BringUpStage;     /* Last bring-up step reached (0xFF = booted). */
+    UINT32 InterfaceUp;      /* 1 when firmware boot was started. */
     UINT8  Mac[6];           /* MAC address of the wlan0 interface. */
     char   InterfaceName[8]; /* Interface name, "wlan0". */
 } QCA6174_STATUS;

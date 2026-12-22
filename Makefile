@@ -118,19 +118,25 @@ $(ELFBRAND): tools/elfbrand.c
 	$(HOST_CC) -O2 -Wall -Wextra $< -o $@
 
 # --- QCA6174 firmware --------------------------------------------------------
-# Firmware images are copied into the ramdisk when they exist in the repo.
-# Put them in firmware/qca6174/ before 'make':
-#   firmware-6.bin  main firmware  -> /firmware/qca6174/firmware-6.bin
-#   board.bin       board data     -> /firmware/qca6174/board.bin
-QCA_FW = $(wildcard firmware/qca6174/firmware-6.bin)
-QCA_BOARD = $(wildcard firmware/qca6174/board.bin)
-QCA_RAMDISK_ARGS =
-ifneq ($(QCA_FW),)
-QCA_RAMDISK_ARGS += firmware/qca6174/firmware-6.bin=$(QCA_FW)
-endif
-ifneq ($(QCA_BOARD),)
-QCA_RAMDISK_ARGS += firmware/qca6174/board.bin=$(QCA_BOARD)
-endif
+# Decompress the host's zstd firmware into the ramdisk layout the kernel reads:
+#   /lib/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin
+#   /lib/firmware/ath10k/QCA6174/hw3.0/board-2.bin
+FW_SRC_DIR ?= /lib/firmware/ath10k/QCA6174/hw3.0
+FW_DIR = $(BUILD_DIR)/firmware
+QCA_FW = $(FW_DIR)/firmware-6.bin
+QCA_BOARD = $(FW_DIR)/board-2.bin
+QCA_RAMDISK_ARGS = \
+	lib/firmware/ath10k/QCA6174/hw3.0/firmware-6.bin=$(QCA_FW) \
+	lib/firmware/ath10k/QCA6174/hw3.0/board-2.bin=$(QCA_BOARD)
+
+$(FW_DIR):
+	@mkdir -p $@
+
+$(QCA_FW): $(FW_SRC_DIR)/firmware-6.bin.zst | $(FW_DIR)
+	zstd -d -c $< > $@
+
+$(QCA_BOARD): $(FW_SRC_DIR)/board-2.bin.zst | $(FW_DIR)
+	zstd -d -c $< > $@
 
 # --- Ramdisk -----------------------------------------------------------------
 $(RAMDISK_TAR): $(KERNEL_ELF) $(USER_ELFS) $(MKRAMDISK) $(QCA_FW) $(QCA_BOARD)
