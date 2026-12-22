@@ -1664,19 +1664,6 @@ void kernel_main(const BOOT_INFO *boot_info) {
 
     ps2_initialize();
 
-    /* Bring up the QCA6174 PCIe wireless adapter, if a slot holds one. */
-    {
-        int qr = qca6174_init();
-        if (qr == 0) {
-            UINT64 qi[6];
-            qca6174_info(qi);
-            serial_puts("kernel: QCA6174 wireless found, chip id=");
-            serial_hex(qi[4]);
-            serial_puts("\n");
-        } else {
-            serial_puts("kernel: QCA6174 wireless not found\n");
-        }
-    }
     serial_puts(g_MouseAvailable ? "kernel: mouse available\n"
                                  : "kernel: mouse not available\n");
 
@@ -1699,6 +1686,35 @@ void kernel_main(const BOOT_INFO *boot_info) {
     g_RamdiskSize = info.RamdiskSize;
     vfs_init(g_Ramdisk, g_RamdiskSize);
     serial_puts("kernel: vfs ok (/bin, /dev, /etc, /tmp, /home)\n");
+
+    /* Bring up the QCA6174 PCIe wireless adapter, load its firmware from the
+     * ramdisk through the VFS and start the wlan0 interface. */
+    {
+        int qr = qca6174_init();
+        if (qr == 0) {
+            QCA6174_STATUS qs;
+            qca6174_info(&qs);
+            serial_puts("kernel: QCA6174 wireless found, chip id=");
+            serial_hex(qs.ChipId);
+            serial_puts("\n");
+            if (qca6174_load_firmware() == 0) {
+                qca6174_info(&qs);
+                serial_puts("kernel: QCA6174 firmware loaded, size=");
+                serial_hex(qs.FirmwareSize);
+                serial_puts(qs.BoardLoaded ? " board loaded\n"
+                                           : " board missing\n");
+                if (qca6174_iface_up() == 0) {
+                    serial_puts("kernel: QCA6174 wlan0 interface started\n");
+                } else {
+                    serial_puts("kernel: QCA6174 wlan0 interface failed\n");
+                }
+            } else {
+                serial_puts("kernel: QCA6174 firmware missing in ramdisk\n");
+            }
+        } else {
+            serial_puts("kernel: QCA6174 wireless not found\n");
+        }
+    }
 
     /* Slot 0 is X, slot 1 is wm. Start X first, with wm and one xterm ready. */
     static const char *const boot_names[2] = { "/bin/X", "/bin/wm" };

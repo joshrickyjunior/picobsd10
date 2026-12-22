@@ -5,9 +5,36 @@
 
 #include "../include/bootinfo.h"
 
+/* Firmware files in the ramdisk, seen through the VFS after vfs_init(). */
+#define QCA6174_FW_FIRMWARE_PATH "/firmware/qca6174/firmware-6.bin"
+#define QCA6174_FW_BOARD_PATH    "/firmware/qca6174/board.bin"
+
+/* Driver status, filled by qca6174_info(). */
+typedef struct {
+    UINT32 DevicePresent;    /* 1 when the PCI function was found. */
+    UINT32 VendorDevice;     /* Vendor and device ID (168c:003e). */
+    UINT32 Subsystem;        /* Subsystem vendor and device ID. */
+    UINT64 Bar0;             /* BAR0 base address (kernel direct map). */
+    UINT32 Irq;              /* PCI interrupt line. */
+    UINT32 ChipId;           /* CHIP_ID register from BAR0. */
+    UINT32 Command;          /* PCI command register after enable. */
+    UINT32 FirmwareLoaded;   /* 1 when the firmware image is accepted. */
+    UINT32 FirmwareSize;     /* Size of the firmware image in bytes. */
+    UINT32 FirmwareChecksum; /* FNV-1a checksum of the firmware image. */
+    UINT32 BoardLoaded;      /* 1 when board data is accepted. */
+    UINT32 BoardSize;        /* Size of the board data in bytes. */
+    UINT32 InterfaceUp;      /* 1 when wlan0 bring-up has started. */
+    UINT8  Mac[6];           /* MAC address of the wlan0 interface. */
+    char   InterfaceName[8]; /* Interface name, "wlan0". */
+} QCA6174_STATUS;
+
 /* Kernel entry points. */
 int qca6174_init(void);
+int qca6174_load_firmware(void);
+int qca6174_iface_up(void);
 int qca6174_present(void);
-int qca6174_info(UINT64 *out);
+int qca6174_firmware_loaded(void);
+int qca6174_interface_up(void);
+int qca6174_info(QCA6174_STATUS *out);
 
 #endif

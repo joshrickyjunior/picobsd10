@@ -28,6 +28,11 @@ MKRAMDISK = $(BUILD_DIR)/mkramdisk
 OVMF_CODE ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 
+# QCA6174 firmware for the ramdisk (host package ships it zstd-compressed).
+FW_SRC_DIR ?= /lib/firmware/ath10k/QCA6174/hw3.0
+FW_DIR = $(BUILD_DIR)/firmware
+FW_FILES = $(FW_DIR)/firmware-6.bin $(FW_DIR)/board-2.bin
+
 # QCA6174 passthrough: PCI address, IOMMU group and VFIO group device.
 QCA_PCI ?= 02:00.0
 QCA_GROUP ?= 11
@@ -87,7 +92,7 @@ $(BUILD_DIR)/kernel_start.o: kernel/start.S
 	@mkdir -p $(BUILD_DIR)
 	$(KERNEL_CC) -c -nostdlib $< -o $@
 
-$(BUILD_DIR)/kernel.o: kernel/kernel.c include/bootinfo.h include/fbsd.h kernel/vfs.h
+$(BUILD_DIR)/kernel.o: kernel/kernel.c include/bootinfo.h include/fbsd.h kernel/vfs.h kernel/qca6174.h
 	@mkdir -p $(BUILD_DIR)
 	$(KERNEL_CC) $(KERNEL_CFLAGS) -c $< -o $@
 
@@ -112,13 +117,28 @@ $(ELFBRAND): tools/elfbrand.c
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) -O2 -Wall -Wextra $< -o $@
 
+# --- QCA6174 firmware --------------------------------------------------------
+# Firmware images are copied into the ramdisk when they exist in the repo.
+# Put them in firmware/qca6174/ before 'make':
+#   firmware-6.bin  main firmware  -> /firmware/qca6174/firmware-6.bin
+#   board.bin       board data     -> /firmware/qca6174/board.bin
+QCA_FW = $(wildcard firmware/qca6174/firmware-6.bin)
+QCA_BOARD = $(wildcard firmware/qca6174/board.bin)
+QCA_RAMDISK_ARGS =
+ifneq ($(QCA_FW),)
+QCA_RAMDISK_ARGS += firmware/qca6174/firmware-6.bin=$(QCA_FW)
+endif
+ifneq ($(QCA_BOARD),)
+QCA_RAMDISK_ARGS += firmware/qca6174/board.bin=$(QCA_BOARD)
+endif
+
 # --- Ramdisk -----------------------------------------------------------------
-$(RAMDISK_TAR): $(KERNEL_ELF) $(USER_ELFS) $(MKRAMDISK)
+$(RAMDISK_TAR): $(KERNEL_ELF) $(USER_ELFS) $(MKRAMDISK) $(QCA_FW) $(QCA_BOARD)
 	$(MKRAMDISK) $@ KERNEL.ELF=$(KERNEL_ELF) \
 		bin/X=$(BUILD_DIR)/X.ELF bin/wm=$(BUILD_DIR)/wm.ELF \
 		bin/xterm=$(BUILD_DIR)/xterm.ELF bin/sh=$(BUILD_DIR)/sh.ELF \
 		bin/gears=$(BUILD_DIR)/gears.ELF bin/ps=$(BUILD_DIR)/ps.ELF \
-		bin/top=$(BUILD_DIR)/top.ELF
+		bin/top=$(BUILD_DIR)/top.ELF $(QCA_RAMDISK_ARGS)
 	@echo "✅ Ramdisk: $@"
 
 # --- Bootloader (mingw64) ----------------------------------------------------
