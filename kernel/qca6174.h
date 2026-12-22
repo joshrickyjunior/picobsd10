@@ -25,6 +25,14 @@ typedef struct {
     UINT32 BoardSize;        /* Size of the board data in bytes. */
     UINT32 TargetVersion;    /* BMI target version (0x05030000 = hw3.2). */
     UINT32 BringUpStage;     /* Last bring-up step reached (0xFF = booted). */
+    UINT32 Indicator;        /* Last FW_INDICATOR value read. */
+    UINT32 DiagMid;          /* FW_INDICATOR sample about 1 s into the wait. */
+    UINT32 DiagReset;        /* SOC_GLOBAL_RESET value before cold reset. */
+    UINT32 DiagRtc;          /* RTC_STATE value at wake. */
+    UINT32 DiagInitInd;      /* FW_INDICATOR before reset. */
+    UINT32 DiagRtcIn;        /* RTC_STATE while reset is asserted. */
+    UINT32 DiagRtcOut;       /* RTC_STATE after reset release. */
+    UINT32 TimeBase;         /* Calibrated TSC cycles per millisecond. */
     UINT32 InterfaceUp;      /* 1 when firmware boot was started. */
     UINT8  Mac[6];           /* MAC address of the wlan0 interface. */
     char   InterfaceName[8]; /* Interface name, "wlan0". */

@@ -181,13 +181,25 @@ vfio-unbind:
 	@echo 0000:$(QCA_PCI) > /sys/bus/pci/drivers_probe
 	@echo "✅ QCA6174 at 0000:$(QCA_PCI) returned to ath10k_pci"
 
+# --- udev rule for /dev/vfio (needs root) ------------------------------------
+# Make every /dev/vfio device readable and writable for all users, also after
+# a reboot, so QEMU can use vfio-pci without root and without chmod by hand.
+VFIO_UDEV_RULE = /etc/udev/rules.d/50-vfio.rules
+
+vfio-udev:
+	@test -d /etc/udev/rules.d || { echo "❌ /etc/udev/rules.d not found"; exit 1; }
+	@echo 'SUBSYSTEM=="vfio", MODE="0666"' > $(VFIO_UDEV_RULE)
+	@chmod 644 $(VFIO_UDEV_RULE)
+	@udevadm control --reload-rules 2>/dev/null || true
+	@udevadm trigger --subsystem-match=vfio 2>/dev/null || true
+	@echo "✅ udev rule installed: $(VFIO_UDEV_RULE)"
+
 # --- Run in QEMU -------------------------------------------------------------
 # QEMU's vvfat driver shows build/efi as the EFI system disk.
 # The QCA6174 is passed through with vfio-pci when its VFIO group exists.
 # If it is not bound yet, ask for root and run 'make vfio-bind' first.
 run: $(BOOT_EFI)
-	@if [ ! -e $(QCA_VFIO) ]; then sudo $(MAKE) --no-print-directory vfio-bind; fi
-	@test -e $(QCA_VFIO) || { echo "❌ $(QCA_VFIO) missing; QCA6174 passthrough unavailable"; exit 1; }
+	@test -e $(QCA_VFIO) || { echo "QCA6174 not bound yet: run make vfio-bind as root once first"; exit 1; }
 	mkdir -p $(BUILD_DIR)/efi/EFI/BOOT
 	cp $(BOOT_EFI) $(BUILD_DIR)/efi/EFI/BOOT/BOOTX64.EFI
 	cp $(OVMF_VARS) $(BUILD_DIR)/OVMF_VARS.fd
@@ -198,9 +210,9 @@ run: $(BOOT_EFI)
 		-drive file=fat:rw:$(BUILD_DIR)/efi,format=raw,if=ide \
 		-device vfio-pci,host=$(QCA_PCI) \
 		-net none
-	@if [ -e $(QCA_VFIO) ]; then sudo $(MAKE) --no-print-directory vfio-unbind; fi
+	@echo "card stays on vfio-pci: run make vfio-unbind as root to return it to ath10k_pci"
 
 clean:
 	rm -rf $(BUILD_DIR)
 
-.PHONY: all run clean vfio-bind vfio-unbind
+.PHONY: all run clean vfio-bind vfio-unbind vfio-udev

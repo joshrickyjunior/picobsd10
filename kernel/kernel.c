@@ -232,6 +232,28 @@ static int setup_paging(const BOOT_INFO *info) {
     return 1;
 }
 
+/* Map an MMIO region that lies above the 4GB identity map into a fixed
+ * virtual window (PML4 slot 1, starting at 0x0000008000000000). The region
+ * must fit in one 2MB page. Returns the virtual base for phys, or 0 on error. */
+static UINT64 high_pdpt_table[512] __attribute__((aligned(4096)));
+static UINT64 high_pd_table[512] __attribute__((aligned(4096)));
+#define MMIO_WINDOW_VIRT 0x0000008000000000ULL
+UINT64 kernel_map_mmio(UINT64 phys, UINT64 size) {
+    if (phys == 0 || size == 0 || size > PAGE_SIZE_2M) return 0;
+    UINT64 offset = phys & (PAGE_SIZE_2M - 1);
+    if (offset + size > PAGE_SIZE_2M) return 0;
+    if (pml4_table[1] == 0) {
+        memset(high_pdpt_table, 0, sizeof(high_pdpt_table));
+        memset(high_pd_table, 0, sizeof(high_pd_table));
+        high_pdpt_table[0] = (UINT64)high_pd_table | 0x03;
+        pml4_table[1] = (UINT64)high_pdpt_table | 0x03;
+    }
+    /* Present, writable, page size 2MB, uncached (PCD). */
+    high_pd_table[0] = (phys & ~(PAGE_SIZE_2M - 1)) | 0x93;
+    __asm__ __volatile__("invlpg (%0)" : : "r"(MMIO_WINDOW_VIRT) : "memory");
+    return MMIO_WINDOW_VIRT + offset;
+}
+
 /* ----------------------------------------------------------------------------
  * GDT, TSS and IDT
  * ---------------------------------------------------------------------------- */
@@ -1694,8 +1716,12 @@ void kernel_main(const BOOT_INFO *boot_info) {
         if (qr == 0) {
             QCA6174_STATUS qs;
             qca6174_info(&qs);
-            serial_puts("kernel: QCA6174 wireless found, chip id=");
+            serial_puts("kernel: QCA6174 wireless found, bar0=");
+            serial_hex(qs.Bar0);
+            serial_puts(" chip id=");
             serial_hex(qs.ChipId);
+            serial_puts(" cycles/ms=");
+            serial_hex(qs.TimeBase);
             serial_puts("\n");
             if (qca6174_load_firmware() == 0) {
                 qca6174_info(&qs);
@@ -1717,6 +1743,20 @@ void kernel_main(const BOOT_INFO *boot_info) {
                     serial_hex(qs.BringUpStage);
                     serial_puts(", target=");
                     serial_hex(qs.TargetVersion);
+                    serial_puts(", indicator=");
+                    serial_hex(qs.Indicator);
+                    serial_puts(", mid=");
+                    serial_hex(qs.DiagMid);
+                    serial_puts(", reset=");
+                    serial_hex(qs.DiagReset);
+                    serial_puts(", rtc=");
+                    serial_hex(qs.DiagRtc);
+                    serial_puts(", ind0=");
+                    serial_hex(qs.DiagInitInd);
+                    serial_puts(", rtcin=");
+                    serial_hex(qs.DiagRtcIn);
+                    serial_puts(", rtcout=");
+                    serial_hex(qs.DiagRtcOut);
                     serial_puts("\n");
                 }
             } else {

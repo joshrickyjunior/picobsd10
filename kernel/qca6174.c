@@ -52,7 +52,7 @@ void *memcpy(void *dest, const void *src, UINTN count);
 #define PCIE_LOCAL_BASE       0x00080000U
 #define CE_BASE(n)            (0x00034400U + (n) * 0x400U)
 #define FW_INDICATOR_ADDR     0x0003A028U
-#define SOC_CHIP_ID_ADDR      0x000000F0U
+#define SOC_CHIP_ID_ADDR      (RTC_SOC_BASE + 0x000000F0U)
 #define CORE_CTRL_ADDR        (SOC_CORE_BASE + 0x0000U)
 #define SOC_GLOBAL_RESET_ADDR (PCIE_LOCAL_BASE + 0x0008U)
 #define SOC_WAKE_ADDR         (PCIE_LOCAL_BASE + 0x0004U)
@@ -121,8 +121,10 @@ void *memcpy(void *dest, const void *src, UINTN count);
 
 /* Target memory addresses used by the BMI download */
 #define BMI_PATCH_LOAD_ADDR     0x00001234U
-#define BMI_DOWNLOAD_LARGE_MAX  2040U
-#define BMI_DOWNLOAD_SMALL_MAX  244U
+/* CE0 max transfer is 256 bytes on QCA6174 PCI; 8 bytes are the LZ header. */
+#define BMI_MAX_DATA_SIZE       256U
+#define BMI_LZ_HDR_SIZE         8U
+#define BMI_LZ_PAYLOAD_MAX      (BMI_MAX_DATA_SIZE - BMI_LZ_HDR_SIZE)
 
 /* Firmware file layout */
 #define FW_MAGIC                "QCA-ATH10K"
@@ -143,9 +145,19 @@ static int g_Found;
 static UINT8 g_Bus, g_Slot, g_Func;
 static UINT16 g_Vendor, g_Device, g_SubVendor, g_SubDevice;
 static UINT32 g_Command, g_Bar0, g_Bar0Hi, g_Irq;
+static UINT64 g_MmioBase;
+
+UINT64 kernel_map_mmio(UINT64 phys, UINT64 size);
 static UINT32 g_ChipId;
 static UINT32 g_TargetVersion;
 static UINT32 g_Stage;
+static UINT32 g_LastIndicator;
+static UINT32 g_DiagMid;
+static UINT32 g_DiagReset;
+static UINT32 g_DiagRtc;
+static UINT32 g_DiagInitInd;
+static UINT32 g_DiagRtcInReset;
+static UINT32 g_DiagRtcOutReset;
 static int g_Awake;
 
 static const UINT8 *g_FirmwareData;
@@ -199,33 +211,33 @@ static inline UINT64 qca_rdtsc(void) {
 
 static UINT64 g_CycPerMs;
 
-/* Wait using PIT channel 2 (one shot, polled output bit 5 of port 0x61). */
-static void pit_raw_ms(UINT32 ms) {
-    while (ms > 0) {
-        UINT32 chunk = ms > 40U ? 40U : ms;
-        UINT32 count = (1193182U * chunk) / 1000U;
-        if (count == 0) count = 1;
-        if (count > 65535U) count = 65535U;
-        UINT8 p61 = qca_inb(0x61);
-        qca_outb(0x43, 0xB0); /* channel 2, mode 0, binary */
-        qca_outb(0x42, (UINT8)(count & 0xFF));
-        qca_outb(0x42, (UINT8)((count >> 8) & 0xFF));
-        qca_outb(0x61, (UINT8)((p61 & ~0x02U) | 0x01U));
-        for (UINT32 i = 0; i < 40000000U; i++) {
-            if (qca_inb(0x61) & 0x20U) break;
-            __asm__ __volatile__("pause");
-        }
-        qca_outb(0x61, (UINT8)(p61 & ~0x01U));
-        ms -= chunk;
-    }
+/* Read a CMOS RTC register, then return the RTC seconds (BCD or binary). */
+static UINT8 cmos_read(UINT8 reg) {
+    qca_outb(0x70, reg);
+    return qca_inb(0x71);
 }
 
+static UINT32 rtc_seconds(void) {
+    UINT8 s = cmos_read(0x00);
+    UINT8 b = cmos_read(0x0B);
+    if (b & 0x04U) return (UINT32)s; /* binary mode */
+    return (UINT32)(s & 0x0FU) + 10U * (UINT32)(s >> 4);
+}
+
+/* Calibrate the TSC against two RTC second edges (about one second). */
 static void qca_time_init(void) {
     if (g_CycPerMs) return;
+    UINT32 s0 = rtc_seconds();
+    UINT64 start = qca_rdtsc();
+    UINT64 limit = start + 20000000000ULL;
+    while (rtc_seconds() == s0 && qca_rdtsc() < limit) __asm__ __volatile__("pause");
     UINT64 t0 = qca_rdtsc();
-    pit_raw_ms(20);
+    UINT32 s1 = rtc_seconds();
+    while (rtc_seconds() == s1 && qca_rdtsc() < limit) __asm__ __volatile__("pause");
     UINT64 t1 = qca_rdtsc();
-    g_CycPerMs = (t1 - t0) / 20U;
+    if (t1 > t0 && rtc_seconds() != s1) {
+        g_CycPerMs = (t1 - t0) / 1000U;
+    }
     if (g_CycPerMs == 0) g_CycPerMs = 2000000U; /* fallback: 2 GHz guess */
 }
 
@@ -260,24 +272,53 @@ static void pci_write32(UINT8 bus, UINT8 slot, UINT8 func, UINT8 offset, UINT32 
     qca_outl(PCI_DATA_PORT, value);
 }
 
+/* Clear the ASPM control bits in the PCIe Link Control register, as
+ * ath10k_pci_hif_power_up() does. With ASPM on, the QCA6174 target does
+ * not signal FW_IND_INITIALIZED after a reset. */
+static void pci_disable_aspm(UINT8 bus, UINT8 slot, UINT8 func) {
+    UINT8 ptr = (UINT8)(pci_read32(bus, slot, func, 0x34) & 0xFCU);
+    for (int i = 0; i < 48 && ptr >= 0x40; i++) {
+        UINT32 cap = pci_read32(bus, slot, func, ptr);
+        UINT8 cap_id = (UINT8)(cap & 0xFFU);
+        UINT8 next = (UINT8)((cap >> 8) & 0xFCU);
+        if (cap_id == 0x10U) { /* PCI Express capability */
+            UINT8 lnkctl = (UINT8)(ptr + 0x10U);
+            UINT8 off = (UINT8)(lnkctl & 0xFCU);
+            UINT32 shift = (UINT32)(lnkctl & 3U) * 8U;
+            UINT32 val = pci_read32(bus, slot, func, off);
+            val &= ~(0x3U << shift); /* ASPM L0s and L1 control = off */
+            pci_write32(bus, slot, func, off, val);
+            return;
+        }
+        if (next == 0 || next <= ptr) break;
+        ptr = next;
+    }
+}
+
 /* ----------------------------------------------------------------------------
  * Device register access with power save wake/sleep (QCA6174 pci_ps = true)
  * ------------------------------------------------------------------------- */
 
 static inline UINT32 qca_mmio_read(UINT32 offset) {
-    return *(volatile UINT32 *)(UINT64)(g_Bar0 + offset);
+    if (g_MmioBase == 0) return 0xFFFFFFFFU;
+    return *(volatile UINT32 *)(UINT64)(g_MmioBase + offset);
 }
 
 static inline void qca_mmio_write(UINT32 offset, UINT32 value) {
-    *(volatile UINT32 *)(UINT64)(g_Bar0 + offset) = value;
+    if (g_MmioBase == 0) return;
+    *(volatile UINT32 *)(UINT64)(g_MmioBase + offset) = value;
 }
 
+/* Wake the target once and keep it awake (ath10k keeps it awake with a
+ * sleep-grace timer; there is no timer here, so never write wake = 0). */
 static int qca_wake(void) {
     if (g_Awake) return 0;
     qca_mmio_write(SOC_WAKE_ADDR, 1U);
     UINT64 end = qca_deadline(100);
     while (qca_rdtsc() < end) {
-        if ((qca_mmio_read(RTC_STATE_ADDR) & 7U) == RTC_STATE_V_ON) {
+        UINT32 rtc = qca_mmio_read(RTC_STATE_ADDR);
+        g_DiagRtc = rtc;
+        if ((rtc & 7U) == RTC_STATE_V_ON) {
             g_Awake = 1;
             return 0;
         }
@@ -287,8 +328,7 @@ static int qca_wake(void) {
 }
 
 static void qca_sleep(void) {
-    qca_mmio_write(SOC_WAKE_ADDR, 0U);
-    g_Awake = 0;
+    /* Keep the target awake between register accesses. */
 }
 
 static UINT32 qca_read32(UINT32 offset) {
@@ -705,12 +745,12 @@ static int bmi_lz_stream_start(UINT32 addr) {
     return bmi_exchange(cmd, sizeof(cmd), 0, 0);
 }
 
-static int bmi_lz_data(const UINT8 *buf, UINT32 len, UINT32 max_chunk) {
-    UINT8 cmd[2048];
+static int bmi_lz_data(const UINT8 *buf, UINT32 len) {
+    UINT8 cmd[BMI_MAX_DATA_SIZE];
     UINT32 off = 0;
     while (off < len) {
         UINT32 n = len - off;
-        if (n > max_chunk) n = max_chunk;
+        if (n > BMI_LZ_PAYLOAD_MAX) n = BMI_LZ_PAYLOAD_MAX;
         wr_le32(cmd, BMI_LZ_DATA);
         wr_le32(cmd + 4, n);
         memcpy(cmd + 8, buf + off, n);
@@ -724,13 +764,13 @@ static int bmi_fast_download(UINT32 addr, const UINT8 *buf, UINT32 len) {
     if (bmi_lz_stream_start(addr) != 0) return -EIO;
     UINT32 head = len & ~3U;
     if (head) {
-        if (bmi_lz_data(buf, head, BMI_DOWNLOAD_LARGE_MAX) != 0) return -EIO;
+        if (bmi_lz_data(buf, head) != 0) return -EIO;
     }
     UINT32 tail = len - head;
     if (tail) {
         UINT8 t[4] = {0, 0, 0, 0};
         memcpy(t, buf + head, tail);
-        if (bmi_lz_data(t, 4, BMI_DOWNLOAD_SMALL_MAX) != 0) return -EIO;
+        if (bmi_lz_data(t, 4) != 0) return -EIO;
     }
     return bmi_lz_stream_start(0);
 }
@@ -761,11 +801,19 @@ static int bmi_done(void) {
 static int qca_wait_target(UINT32 timeout_ms, UINT32 *out_val) {
     UINT64 end = qca_deadline(timeout_ms);
     UINT32 val = 0;
+    int got_mid = 0;
     for (;;) {
         val = qca_read32(FW_INDICATOR_ADDR);
-        if (val == 0xFFFFFFFFU) break;
-        if (val & FW_IND_EVENT_PENDING) break;
-        if (val & FW_IND_INITIALIZED) break;
+        g_LastIndicator = val;
+        if (!got_mid && timeout_ms >= 3000U && qca_rdtsc() + g_CycPerMs * 1000U >= end) {
+            g_DiagMid = val;
+            got_mid = 1;
+        }
+        /* 0xffffffff means a failed read; keep polling like ath10k does. */
+        if (val != 0xFFFFFFFFU &&
+            ((val & FW_IND_EVENT_PENDING) || (val & FW_IND_INITIALIZED))) {
+            break;
+        }
         if (qca_rdtsc() >= end) break;
         qca_msleep(1);
     }
@@ -777,13 +825,15 @@ static int qca_wait_target(UINT32 timeout_ms, UINT32 *out_val) {
 }
 
 static void qca_cold_reset(void) {
+    /* Put the target into reset, wait, then release reset. */
     UINT32 val = qca_read32(SOC_GLOBAL_RESET_ADDR);
+    g_DiagReset = val;
     qca_write32(SOC_GLOBAL_RESET_ADDR, val | 1U);
     qca_msleep(20);
-    g_Awake = 0;
+    g_DiagRtcInReset = qca_mmio_read(RTC_STATE_ADDR);
     qca_write32(SOC_GLOBAL_RESET_ADDR, val & ~1U);
     qca_msleep(20);
-    g_Awake = 0;
+    g_DiagRtcOutReset = qca_mmio_read(RTC_STATE_ADDR);
 }
 
 static void qca_warm_reset(void) {
@@ -932,13 +982,15 @@ static const CLK_PARAM g_Qca6174Clk[8] = {
 };
 
 static int qca_pll_wait_ready(void) {
-    for (UINT32 i = 0; i < 100000U; i++) {
+    /* Poll for up to 1 second (ath10k waits 100000 * 10 us). */
+    UINT64 end = qca_deadline(1000);
+    for (;;) {
         UINT32 val = 0;
         if (bmi_read_soc_reg(RTC_SYNC_STATUS_ADDR, &val) != 0) return -EIO;
         if ((val & 0x20U) == 0) return 0;
-        qca_msleep(1);
+        if (qca_rdtsc() >= end) return -EIO;
+        qca_pause();
     }
-    return -EIO;
 }
 
 static int qca_enable_pll(void) {
@@ -1168,7 +1220,7 @@ int qca6174_info(QCA6174_STATUS *out) {
     out->DevicePresent = (UINT32)(g_Found ? 1 : 0);
     out->VendorDevice = ((UINT32)g_Vendor << 16) | g_Device;
     out->Subsystem = ((UINT32)g_SubVendor << 16) | g_SubDevice;
-    out->Bar0 = (UINT64)g_Bar0;
+    out->Bar0 = ((UINT64)g_Bar0Hi << 32) | g_Bar0;
     out->Irq = g_Irq;
     out->ChipId = g_ChipId;
     out->Command = g_Command;
@@ -1179,6 +1231,14 @@ int qca6174_info(QCA6174_STATUS *out) {
     out->BoardSize = (UINT32)g_BoardSize;
     out->TargetVersion = g_TargetVersion;
     out->BringUpStage = g_Stage;
+    out->Indicator = g_LastIndicator;
+    out->DiagMid = g_DiagMid;
+    out->DiagReset = g_DiagReset;
+    out->DiagRtc = g_DiagRtc;
+    out->DiagInitInd = g_DiagInitInd;
+    out->DiagRtcIn = g_DiagRtcInReset;
+    out->DiagRtcOut = g_DiagRtcOutReset;
+    out->TimeBase = (UINT32)g_CycPerMs;
     out->InterfaceUp = (UINT32)(g_InterfaceUp ? 1 : 0);
     for (UINTN i = 0; i < 6; i++) out->Mac[i] = g_Mac[i];
     for (UINTN i = 0; i < sizeof(g_IfaceName) && i < sizeof(out->InterfaceName); i++) {
@@ -1188,14 +1248,13 @@ int qca6174_info(QCA6174_STATUS *out) {
 }
 
 int qca6174_init(void) {
-    int bus;
     UINT8 slot, func;
     g_Found = 0;
     g_ChipId = 0;
     g_TargetVersion = 0;
     g_Stage = 0;
 
-    for (bus = 0; bus < 256; bus++) {
+    for (int bus = 0; bus < 256; bus++) {
         for (slot = 0; slot < 32; slot++) {
             for (func = 0; func < 8; func++) {
                 UINT32 id = pci_read32((UINT8)bus, slot, func, 0x00);
@@ -1222,22 +1281,33 @@ int qca6174_init(void) {
     g_SubDevice = (UINT16)((pci_read32(g_Bus, g_Slot, g_Func, 0x2C) >> 16) & 0xFFFFU);
     g_Irq = pci_read32(g_Bus, g_Slot, g_Func, 0x3C) & 0xFFU;
 
-    /* Enable memory space and bus mastering. */
+    /* Enable memory space and bus mastering, then turn PCIe ASPM off. */
     g_Command |= 0x00000006U;
     pci_write32(g_Bus, g_Slot, g_Func, 0x04, g_Command);
+    pci_disable_aspm(g_Bus, g_Slot, g_Func);
 
-    g_Bar0 = pci_read32(g_Bus, g_Slot, g_Func, 0x10) & ~0xFU;
-    g_Bar0Hi = pci_read32(g_Bus, g_Slot, g_Func, 0x14);
+    /* BAR0 is a 64-bit memory BAR: low half in 0x10, high half in 0x14. */
+    UINT32 bar_raw = pci_read32(g_Bus, g_Slot, g_Func, 0x10);
+    g_Bar0 = bar_raw & ~0xFU;
+    g_Bar0Hi = ((bar_raw & 0x6U) == 0x4U) ? pci_read32(g_Bus, g_Slot, g_Func, 0x14) : 0;
+    g_MmioBase = ((UINT64)g_Bar0Hi << 32) | g_Bar0;
+    if (g_MmioBase >= 0x100000000ULL) {
+        /* Above the 4GB identity map: map it into the high MMIO window. */
+        g_MmioBase = kernel_map_mmio(g_MmioBase, 0x200000ULL);
+    }
 
-    /* Time base and the chip ID register (SOC_CHIP_ID at BAR0 + 0xf0). */
+    /* Time base and the chip ID register (RTC_SOC base + 0xf0). */
     qca_time_init();
     g_Awake = 0;
-    if (g_Bar0 != 0) {
+    if (g_MmioBase != 0) {
         g_ChipId = qca_read32(SOC_CHIP_ID_ADDR);
+        g_DiagInitInd = qca_read32(FW_INDICATOR_ADDR);
     }
-    /* Memory banks hint for hi_early_alloc (hw3.x chip revisions). */
+    /* Memory banks hint for hi_early_alloc (QCA6174 chip revisions). */
     UINT32 rev = (g_ChipId & 0xF00U) >> 8;
-    g_Banks = (rev >= 4U) ? 9U : 3U;
+    if (rev >= 8U) g_Banks = 9U;       /* hw3.0 / hw3.1 / hw3.2 */
+    else if (rev == 6U) g_Banks = 2U;  /* hw1.3 */
+    else g_Banks = 3U;                 /* hw1.0 / hw1.1 / hw2.1 / hw2.2 */
     return 0;
 }
 
