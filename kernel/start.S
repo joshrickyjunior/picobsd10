@@ -30,7 +30,65 @@ kernel_stack_bottom:
     .skip 16384
 kernel_stack_top:
 
+.align 16
+syscall_user_rsp:
+    .quad 0
+syscall_kernel_stack_bottom:
+    .skip 16384
+syscall_kernel_stack_top:
+
 .section .text
+
+/* FreeBSD x86_64 syscall entry: SYSCALL saves RIP in RCX and RFLAGS in R11
+ * and does not switch stacks. Copy the user context into a REGISTERS frame
+ * on the kernel stack, call syscall_handler, then return with IRETQ. */
+.global syscall_entry
+.extern syscall_handler
+syscall_entry:
+    movq %rsp, syscall_user_rsp(%rip)
+    leaq syscall_kernel_stack_top(%rip), %rsp
+    pushq $0x1B
+    pushq syscall_user_rsp(%rip)
+    pushq %r11
+    pushq $0x23
+    pushq %rcx
+    pushq $128
+    pushq $0
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rbx
+    pushq %rbp
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %rdi
+    call syscall_handler
+
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rbp
+    popq %rbx
+    popq %rdx
+    popq %rcx
+    popq %rax
+    addq $16, %rsp
+    iretq
 
 .macro ISR_NOERR vector
 .global isr\vector
